@@ -21,6 +21,11 @@ const fixtures = folders.flatMap((folder, group) => Array.from({ length: 6 }, (_
     const errors = [];
     let originalState;
     page.on('pageerror', error => errors.push(error.message));
+    await page.addLocatorHandler(page.locator('dialog.perf-watchdog-popup[open]'), async popup => {
+        console.warn('宿主性能告警：', await popup.getAttribute('aria-label'));
+        await page.evaluate(() => SillyTavern.getContext().getPerformanceWatchdog()?.muteForSession());
+        await popup.locator('.popup-button-ok').click();
+    });
     await page.route('**/sillytavern-theme-manager/*', route => {
         const file = new URL(route.request().url()).pathname.split('/').pop();
         return ['script.js', 'style.css'].includes(file)
@@ -69,6 +74,8 @@ const fixtures = folders.flatMap((folder, group) => Array.from({ length: 6 }, (_
             const ctx = SillyTavern.getContext();
             const preferences = {
                 themeManager_viewMode: 'folders',
+                themeManager_listLayout: 'grouped',
+                themeManager_favoritesOnly: false,
                 themeManager_groupMode: 'custom',
                 themeManager_galleryFilter: '__all__',
                 themeManager_galleryPageSize: 4,
@@ -87,7 +94,9 @@ const fixtures = folders.flatMap((folder, group) => Array.from({ length: 6 }, (_
                 const saved = await ctx.themes.save(name, { name, blur_tint_color: '#303030', border_color: '#606060', custom_css: '' }, { saveSettings: false });
                 if (!saved) throw new Error('创建测试主题失败 ' + name);
             }
-            await ctx.saveSettingsDebounced();
+            const { saveSettingsDebounced } = await import('/script.js');
+            saveSettingsDebounced();
+            await saveSettingsDebounced.flush();
         }, { fixtures, folders });
         await page.reload({ waitUntil: 'domcontentloaded' });
         await page.waitForSelector('#theme-manager-panel', { state: 'attached', timeout: 60000 });
@@ -95,7 +104,7 @@ const fixtures = folders.flatMap((folder, group) => Array.from({ length: 6 }, (_
         await page.evaluate(() => {
             document.querySelectorAll('dialog[open]').forEach(dialog => dialog.close());
             if (!document.querySelector('#user-settings-block').classList.contains('openDrawer')) document.querySelector('#user-settings-button .drawer-toggle').click();
-            if (document.querySelector('#theme-manager-content').hidden) document.querySelector('#theme-manager-header').click();
+            if (document.querySelector('#theme-manager-content').hidden) document.querySelector('#tm-panel-toggle').click();
         });
         await page.locator('#theme-search-box').fill(prefix);
         await page.waitForFunction(prefix => {
@@ -118,10 +127,12 @@ const fixtures = folders.flatMap((folder, group) => Array.from({ length: 6 }, (_
         await checkFolder(folders[0], true);
         await page.locator('#theme-search-box').fill(prefix);
         await page.waitForFunction(() => document.querySelector('.theme-gallery-page-info')?.options.length === 5);
-        await page.locator(`.theme-gallery-tag[data-gallery-filter="${folders[1]}"]`).tap();
+        await page.locator('#tm-groups-btn').tap();
+        await page.locator(`[data-group-filter="${folders[1]}"]`).tap();
         await page.waitForFunction(() => document.querySelector('.theme-gallery-page-info')?.options.length === 2);
         await checkFolder(folders[1], true);
-        await page.locator('.theme-gallery-tag[data-gallery-filter="__all__"]').tap();
+        await page.locator('#tm-groups-btn').tap();
+        await page.locator('[data-group-filter="__all__"]').tap();
         await page.waitForFunction(() => document.querySelector('.theme-gallery-page-info')?.options.length === 5);
         await page.locator('.theme-gallery-page-size').selectOption('8');
         await page.waitForFunction(() => document.querySelectorAll('.theme-list .theme-item').length === 8);
@@ -171,12 +182,14 @@ const fixtures = folders.flatMap((folder, group) => Array.from({ length: 6 }, (_
         await jump(2);
         await jump(1);
         await checkFolder(folders[0], false);
-        await page.locator('#batch-dissolve-btn').tap();
-        await page.waitForTimeout(300);
+        assert(await page.locator('#batch-dissolve-btn').isDisabled(), '无文件夹选择时禁用解散');
         assert.equal(confirmations, 2, '退出批量模式后不得保留隐藏的文件夹选择');
         assert.deepEqual(await names(), expected);
         assert.deepEqual(errors, [], '浏览器不得出现 pageerror');
         console.log('通过，取消解散保留选择，确认解散仅处理仍选中的文件夹，退出批量模式清空选择');
+    } catch (error) {
+        console.error('回归现场', await page.evaluate(() => ({ rows: document.querySelectorAll('.theme-list .theme-item').length, text: document.querySelector('.theme-content')?.innerText.slice(0, 300), preferences: SillyTavern.getContext().extensionSettings['theme-manager'] })), errors);
+        throw error;
     } finally {
         try {
             if (originalState) await page.evaluate(async ({ prefix, originalState }) => {
@@ -187,7 +200,9 @@ const fixtures = folders.flatMap((folder, group) => Array.from({ length: 6 }, (_
                 Object.keys(store).forEach(key => { localStorage.removeItem(key); delete store[key]; });
                 Object.assign(store, originalState.settings);
                 for (const [key, value] of Object.entries(store)) localStorage.setItem(key, JSON.stringify(value));
-                await ctx.saveSettingsDebounced();
+                const { saveSettingsDebounced } = await import('/script.js');
+                saveSettingsDebounced();
+                await saveSettingsDebounced.flush();
             }, { prefix, originalState });
         } finally {
             await browser.close();
