@@ -7,7 +7,7 @@
         const saveAsButton = document.querySelector('#ui-preset-save-button');
 
         if (originalSelect && updateButton && saveAsButton && window.SillyTavern?.getContext && !document.querySelector('#theme-manager-panel')) {
-            console.log("美化批量管理器（懒人三改） v1.0.1: 初始化...");
+            console.log("美化批量管理器（懒人三改） v1.0.1 · Luker 0.1: 初始化...");
             clearInterval(initInterval);
 
             try {
@@ -83,7 +83,63 @@
 
                 let allParsedThemes = [];
                 let gallerySortedCategories = [];
-                let isReorderMode = false;
+                const { themes: nativeThemes, eventSource: themeEvents, eventTypes: themeEventTypes } = SillyTavern.getContext();
+                const isLuker = typeof nativeThemes?.apply === 'function' && typeof nativeThemes?.list === 'function';
+                const STATS_KEY = 'themeManager_usage';
+                const SORT_KEY = 'themeManager_sort';
+                const TOOLS_KEY = 'themeManager_toolsCollapsed';
+                let usage = loadJSON(STATS_KEY, {});
+                let sortMode = loadJSON(SORT_KEY, 'default');
+                let lastActive = getCurrentActiveThemeName();
+                let styleTimer, resortTimer, switchSeq = 0, pendingKey = '';
+
+                function entryFor(key) {
+                    return isLuker ? nativeThemes.list().find(entry => entry.key === key) : null;
+                }
+
+                function usageCount(key) {
+                    return Number(usage[key]?.count) || 0;
+                }
+
+                function sortThemes(themes) {
+                    if (sortMode === 'latest') themes.sort((a, b) => (usage[b.value]?.imported || 0) - (usage[a.value]?.imported || 0));
+                    if (sortMode === 'most') themes.sort((a, b) => usageCount(b.value) - usageCount(a.value));
+                    if (sortMode === 'least') themes.sort((a, b) => usageCount(a.value) - usageCount(b.value));
+                    return themes;
+                }
+
+                async function switchTheme(key) {
+                    if (!isLuker) {
+                        await ensureNativeThemeFresh(key);
+                        originalSelect.value = key;
+                        originalSelect.dispatchEvent(new Event('change'));
+                        return true;
+                    }
+                    if (pendingKey === key) return false;
+                    const option = findSelectOptionByValue(originalSelect, key);
+                    const entry = option?.dataset.themeName
+                        ? { name: option.dataset.themeName, source: option.dataset.themeSource }
+                        : entryFor(key);
+                    if (!entry) return false;
+                    if (!pendingKey && nativeThemes.getActive()?.key === key && originalSelect.value === key) return true;
+                    const seq = ++switchSeq;
+                    pendingKey = key;
+                    try {
+                        const applied = await nativeThemes.apply(entry.name, { source: entry.source });
+                        if (seq !== switchSeq) return false;
+                        if (!applied || nativeThemes.getActive()?.key !== key) throw new Error('主题未生效');
+                        onActiveThemeChanged();
+                        return true;
+                    } catch (error) {
+                        if (seq === switchSeq) {
+                            updateActiveState();
+                            toastr.error('切换美化失败，已保留当前主题');
+                        }
+                        return false;
+                    } finally {
+                        if (seq === switchSeq) pendingKey = '';
+                    }
+                }
                 let isBindingMode = false;
                 let themeNameToBind = null;
 
@@ -105,9 +161,70 @@
                     }
                 }
 
-                async function getAllThemesFromAPI() { return (await apiRequest('settings/get', 'POST', {})).themes || []; }
-                async function deleteTheme(themeName) { markRecentlyDeleted(recentlyDeletedThemes, themeName); await apiRequest('themes/delete', 'POST', { name: themeName }); }
-                async function saveTheme(themeObject) { await apiRequest('themes/save', 'POST', themeObject); }
+                async function getAllThemesFromAPI() {
+                    if (isLuker) return nativeThemes.list().map(t => ({ ...t, name: t.key }));
+                    return (await apiRequest('settings/get', 'POST', {})).themes || [];
+                }
+
+                async function deleteTheme(themeName) {
+                    if (isLuker) {
+                        const entry = entryFor(themeName);
+                        if (!entry || entry.builtin) throw new Error('内置主题只读');
+                        await nativeThemes.delete(entry.name);
+                    } else {
+                        await apiRequest('themes/delete', 'POST', { name: themeName });
+                    }
+                    markRecentlyDeleted(recentlyDeletedThemes, themeName);
+                    delete usage[themeName];
+                    saveJSON(STATS_KEY, usage);
+                }
+
+                async function saveTheme(themeObject) {
+                    if (!isLuker) return apiRequest('themes/save', 'POST', themeObject);
+                    if (nativeThemes.list().some(t => t.name === themeObject.name)) throw new Error('同名主题已存在');
+                    // beta.2 saves the document without applying it, but also changes the selection.
+                    const before = nativeThemes.getActive();
+                    const oldSource = powerUserSettings.theme_source;
+                    const saved = await nativeThemes.save(themeObject.name, themeObject, { saveSettings: false });
+                    if (!saved) throw new Error('保存失败');
+                    if (before && nativeThemes.getActive()?.key === before.key && powerUserSettings.theme === themeObject.name) {
+                        powerUserSettings.theme = before.name;
+                        if (oldSource) powerUserSettings.theme_source = oldSource;
+                        else delete powerUserSettings.theme_source;
+                        originalSelect.value = before.key;
+                        SillyTavern.getContext().syncLukerSelect?.(originalSelect);
+                    }
+                }
+
+                async function commitRename(oldName, newName, themeObject) {
+                    if (isLuker) {
+                        const entry = entryFor(oldName);
+                        if (!entry || entry.builtin || entryFor(newName)) return false;
+                        try {
+                            const result = await nativeThemes.rename(entry.name, newName);
+                            if (!result?.renamed) return false;
+                            markRecentlyDeleted(recentlyDeletedThemes, oldName);
+                            await migrateThemeIdentity(oldName, result.newName);
+                            return true;
+                        } catch (error) {
+                            toastr.error('重命名失败：' + error.message);
+                            return false;
+                        }
+                    }
+                    if (themeObject) {
+                        const newThemeObject = { ...themeObject, name: newName };
+                        await saveTheme(newThemeObject);
+                        await apiRequest('themes/delete', 'POST', { name: oldName });
+                        syncNativeThemeCache(oldName, newThemeObject);
+                    } else {
+                        renameSessionLiveThemeKey(oldName, newName);
+                    }
+                    markRecentlyDeleted(recentlyDeletedThemes, oldName);
+                    manualUpdateOriginalSelect('rename', oldName, newName);
+                    reapplyIfActiveThemeChanged(oldName, newName);
+                    await migrateThemeIdentity(oldName, newName);
+                    return true;
+                }
 
                 const recentlyDeletedBgFiles = new Set();
                 const recentlyDeletedThemes = new Set();
@@ -524,6 +641,11 @@
                             return { r, g, b, a };
                         }
                     }
+                    if (/^hsla?[(]/i.test(s) && CSS.supports('color', s)) {
+                        const ctx = document.createElement('canvas').getContext('2d');
+                        ctx.fillStyle = s;
+                        if (/^(#|rgb)/.test(ctx.fillStyle)) return parseCssColorToRgba(ctx.fillStyle);
+                    }
                     return null;
                 }
 
@@ -537,12 +659,17 @@
                 function findOfflineCssVarInCustomCss(customCss, varName) {
                     if (!customCss) return null;
                     const escapedVar = varName.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-                    const regex = new RegExp(`${escapedVar}\\s*:\\s*([^;!\\n}]+)`, 'i');
-                    const match = customCss.match(regex);
-                    if (!match) return null;
-                    const candidate = match[1].trim();
-                    if (/url\s*\(|var\s*\(/i.test(candidate)) return null;
-                    return sanitizeOfflineCssColor(candidate, null);
+                    const regex = new RegExp(escapedVar + '\\s*:\\s*([^;!}]+)\\s*(!important)?', 'gi');
+                    let color = null;
+                    let important = false;
+                    for (const match of customCss.matchAll(regex)) {
+                        if (important && !match[2]) continue;
+                        const candidate = sanitizeOfflineCssColor(match[1], null);
+                        if (!candidate || candidate.includes('var(')) continue;
+                        color = candidate;
+                        important = Boolean(match[2]);
+                    }
+                    return color;
                 }
 
                 function findOfflineBodyBackdropInCustomCss(customCss) {
@@ -697,7 +824,6 @@
                     }
                 })();
                 let savePaletteSummariesTimer = null;
-                let hasAttemptedAutoPaletteSync = false;
                 let isSyncingOfflinePalettes = false;
 
                 function queueSavePaletteSummaries() {
@@ -715,17 +841,18 @@
                     if (!themeObj || themeObj.__baibaokuLazyTheme === true) return null;
                     const fullCss = typeof themeObj.custom_css === 'string' ? themeObj.custom_css : '';
                     const headCss = fullCss.slice(0, 3500);
+                    const uiCss = fullCss.replace(/\/\*[\s\S]*?\*\//g, '');
                     const radiusMatch = headCss.match(/border-radius\s*:\s*(\d{1,2})px/i);
                     const cssLocalBg = findOfflineLocalBgInCustomCss(headCss);
                     return {
                         main_text_color: findOfflineCssVarInCustomCss(headCss, '--SmartThemeBodyColor') || themeObj.main_text_color || '',
                         italics_text_color: findOfflineCssVarInCustomCss(headCss, '--SmartThemeEmColor') || themeObj.italics_text_color || '',
                         quote_text_color: findOfflineCssVarInCustomCss(headCss, '--SmartThemeQuoteColor') || themeObj.quote_text_color || '',
-                        blur_tint_color: findOfflineCssVarInCustomCss(headCss, '--SmartThemeBlurTintColor') || themeObj.blur_tint_color || '',
+                        blur_tint_color: findOfflineCssVarInCustomCss(uiCss, '--SmartThemeBlurTintColor') || themeObj.blur_tint_color || '',
                         chat_tint_color: findOfflineCssVarInCustomCss(headCss, '--SmartThemeChatTintColor') || themeObj.chat_tint_color || '',
                         bot_mes_blur_tint_color: findOfflineCssVarInCustomCss(headCss, '--SmartThemeBotMesBlurTintColor') || themeObj.bot_mes_blur_tint_color || '',
                         user_mes_blur_tint_color: findOfflineCssVarInCustomCss(headCss, '--SmartThemeUserMesBlurTintColor') || themeObj.user_mes_blur_tint_color || '',
-                        border_color: findOfflineCssVarInCustomCss(headCss, '--SmartThemeBorderColor') || themeObj.border_color || '',
+                        border_color: findOfflineCssVarInCustomCss(uiCss, '--SmartThemeBorderColor') || themeObj.border_color || '',
                         bodyBg: findOfflineBodyBackdropInCustomCss(headCss) || '',
                         bubbleRadius: radiusMatch ? `${Math.min(12, Math.max(2, Number(radiusMatch[1])))}px` : '4px',
                         localCssBg: cssLocalBg && !cssLocalBg.primary.startsWith('data:') ? cssLocalBg.primary : '',
@@ -735,11 +862,16 @@
                 }
 
                 function recordCurrentActiveThemePaletteFromMemory() {
-                    const curName = originalSelect.value || (powerUserSettings && powerUserSettings.theme) || '';
+                    const curName = getCurrentActiveThemeName();
                     if (!curName || !powerUserSettings) return;
-                    if (powerUserSettings.main_text_color) {
+                    if (powerUserSettings.main_text_color || powerUserSettings.blur_tint_color) {
                         const summary = summarizeThemeColorsOnly(powerUserSettings);
                         if (summary) {
+                            if (isLuker) {
+                                const css = getComputedStyle(document.documentElement);
+                                summary.blur_tint_color = css.getPropertyValue('--SmartThemeBlurTintColor').trim() || summary.blur_tint_color;
+                                summary.border_color = css.getPropertyValue('--SmartThemeBorderColor').trim() || summary.border_color;
+                            }
                             persistedPaletteSummaries[curName] = summary;
                             queueSavePaletteSummaries();
                         }
@@ -799,7 +931,7 @@
                     }
 
                     let summaryObj = persistedPaletteSummaries[themeName] || null;
-                    if (!summaryObj && typeof window.baibaokuHydrateTheme === 'function') {
+                    if (!summaryObj && (isLuker || typeof window.baibaokuHydrateTheme === 'function')) {
                         const singleFull = await fetchFullThemeFromServer(themeName);
                         if (singleFull) {
                             summaryObj = summarizeThemeColorsOnly(singleFull);
@@ -832,6 +964,25 @@
                     isSyncingOfflinePalettes = true;
                     if (!silent) showLoader();
                     try {
+                        if (isLuker) {
+                            const entries = nativeThemes.list();
+                            let count = 0;
+                            for (let i = 0; i < entries.length; i += 3) {
+                                await Promise.all(entries.slice(i, i + 3).map(async ({ key, name, source }) => {
+                                    const doc = await fetchFullThemeFromServer(key, { name, source });
+                                    if (doc) {
+                                        persistedPaletteSummaries[key] = summarizeThemeColorsOnly(doc);
+                                        count++;
+                                    }
+                                }));
+                            }
+                            queueSavePaletteSummaries();
+                            resolvedThemePaletteCache.clear();
+                            if (themeGroupMode === 'color') await ensureAllThemeColorsClassified();
+                            else if (themeViewMode === 'gallery') await redrawThemeGallery();
+                            if (!silent) toastr.info('已同步 ' + count + ' / ' + entries.length + ' 套美化的配色');
+                            return;
+                        }
                         let themes = await getAllThemesFromAPI();
                         let count = 0;
                         for (let i = 0; i < themes.length; i++) {
@@ -872,18 +1023,6 @@
                     }
                 }
 
-                function scheduleAutoPaletteIndexIfNeeded() {
-                    if (hasAttemptedAutoPaletteSync || isSyncingOfflinePalettes) return;
-                    const missing = allParsedThemes.some(t => !Object.prototype.hasOwnProperty.call(persistedPaletteSummaries, t.value));
-                    if (!missing) {
-                        hasAttemptedAutoPaletteSync = true;
-                        return;
-                    }
-                    hasAttemptedAutoPaletteSync = true;
-                    setTimeout(() => {
-                        syncAllOfflineThemePalettesOnce({ silent: true });
-                    }, 380);
-                }
 
                 // ===================== 三改新增 1：OKLCH 彩度显著度「主题 + 绑定背景图」整体色系识别引擎（支持 6色 / 12色 一键秒切） =====================
                 const COLOR_12_DEFS = [
@@ -956,6 +1095,7 @@
                 }
 
                 function classifySingleOklchPixel(L, C, h) {
+                    if (L >= 0.78 && C >= 0.011 && (h >= 335 || h < 22)) return { bucket: '粉色', isChromatic: true, salience: 1 };
                     // 极暗像素直接归入黑色，防止深色底微小噪点误判为深蓝/深棕
                     if (L < 0.23 && C < 0.048) return { bucket: '黑色', isChromatic: false, salience: 0 };
 
@@ -1127,13 +1267,24 @@
                     return out;
                 }
 
+                // Prefer visible UI colors over chat text, wallpaper and decorative images.
+                function classifyUi(summary) {
+                    if (!summary) return null;
+                    const samples = [];
+                    for (const [value, weight] of [[summary.blur_tint_color, 65], [summary.border_color, 35]]) {
+                        const rgba = parseCssColorToRgba(value);
+                        if (rgba && rgba.a > 0.05) samples.push({ ...rgba, w: weight * rgba.a });
+                    }
+                    if (!samples.length) return null;
+                    return classifyRgbSamplesToColor12(samples);
+                }
+
                 function buildThemeColorSignature(themeName) {
                     const hasP = themesWithPreviewImage.has(themeName) ? '1' : '0';
                     const bBg = themeBackgroundBindings[themeName] || '';
                     const pSum = persistedPaletteSummaries[themeName];
-                    const lBg = pSum?.localBg || '';
-                    const sumTag = pSum ? `${pSum.base || ''}_${pSum.bot || ''}_${pSum.quote || ''}` : '0';
-                    return `${hasP}|${bBg}|${lBg}|${sumTag}`;
+                    return JSON.stringify([2, hasP, bBg, pSum?.blur_tint_color, pSum?.border_color, pSum?.localCssBg,
+                        pSum?.chat_tint_color, pSum?.bot_mes_blur_tint_color, pSum?.user_mes_blur_tint_color, pSum?.bodyBg]);
                 }
 
                 // 核心：计算单个主题的 12 色系分类（有抓拍读抓拍；没抓拍但绑了背景图直接读本地绑定背景缩略图并与主题气泡色融合识别！）
@@ -1145,10 +1296,8 @@
                         return cached.c12;
                     }
 
-                    let c12 = null;
-
-                    // 1. 若已有抓拍/上传的真实预览图（天然包含主题装饰 + 绑定的背景图），直接采样预览缩略图
-                    if (themesWithPreviewImage.has(themeName)) {
+                    let c12 = classifyUi(persistedPaletteSummaries[themeName]);
+                    if (!c12 && themesWithPreviewImage.has(themeName)) {
                         try {
                             const blob = await getThemePreviewImage(themeName);
                             if (blob) {
@@ -1168,7 +1317,7 @@
 
                     // 2. 若尚未抓拍，但绑定了本地背景图（或主题自带本地背景图），直接读取本地背景缩略图并与主题配色叠加融合识别（0外网流量！）
                     const boundBg = themeBackgroundBindings[themeName];
-                    const palette = await getResolvedOfflinePalette(themeName, boundBg);
+                    const palette = c12 ? null : await getResolvedOfflinePalette(themeName, boundBg);
                     if (!c12 && palette && palette.localBgThumb) {
                         let bgImg = await loadLocalImgForColorSample(palette.localBgThumb, 1600);
                         if (!bgImg && palette.localBgFallback && palette.localBgFallback !== palette.localBgThumb) {
@@ -1200,23 +1349,22 @@
 
                     // 3. 既未抓拍也未绑定本地背景图时，按主题真实 CSS 配色摘要识别
                     if (!c12) {
-                        c12 = classifyRgbSamplesToColor12(buildPaletteVirtualSamples(palette));
+                        c12 = persistedPaletteSummaries[themeName] ? classifyRgbSamplesToColor12(buildPaletteVirtualSamples(palette)) : '灰色';
                     }
 
                     if (!VALID_COLOR_12_SET.has(c12)) c12 = '灰色';
-                    themeColorCache[themeName] = { c12, sig };
+                    if (persistedPaletteSummaries[themeName] || themesWithPreviewImage.has(themeName) || boundBg) {
+                        themeColorCache[themeName] = { c12, sig: buildThemeColorSignature(themeName) };
+                    }
                     queueSaveThemeColorCache();
                     return c12;
                 }
 
                 function getThemeCachedColor12Sync(themeName) {
                     const cached = themeColorCache[themeName];
-                    if (cached && VALID_COLOR_12_SET.has(cached.c12)) return cached.c12;
-                    // 尚未异步采样绑定背景图前，先用内存配色即时给一个零延迟初值，后台分批扫完后自动刷新为精准融合色
-                    const boundBg = themeBackgroundBindings[themeName];
+                    if (cached && cached.sig === buildThemeColorSignature(themeName) && VALID_COLOR_12_SET.has(cached.c12)) return cached.c12;
                     const summary = persistedPaletteSummaries[themeName];
-                    const quickPalette = summary ? summaryToResolvedPalette(summary, boundBg) : extractOfflinePalette(null, boundBg);
-                    return classifyRgbSamplesToColor12(buildPaletteVirtualSamples(quickPalette));
+                    return classifyUi(summary) || (summary ? classifyRgbSamplesToColor12(buildPaletteVirtualSamples(extractOfflinePalette(summary, themeBackgroundBindings[themeName]))) : '灰色');
                 }
 
                 function getActiveColorDefs(granularity) {
@@ -3344,6 +3492,7 @@ html[data-tm-opaque-panels="1"] body .swal2-popup {
                 }
 
                 function manualUpdateOriginalSelect(action, oldName, newName) {
+                    if (isLuker) return;
                     const originalSelect = document.querySelector('#themes');
                     if (!originalSelect) return;
                     if (action === 'add') {
@@ -3363,6 +3512,7 @@ html[data-tm-opaque-panels="1"] body .swal2-popup {
                 // 同步 ST 原生的主题内存缓存（power-user.js 里的私有 themes 数组），
                 // 避免绕过原生保存/删除流程导致缓存与磁盘不一致，从而不需要刷新页面
                 function syncNativeThemeCache(oldName, newThemeObject) {
+                    if (isLuker) return;
                     if (oldName && sessionLiveThemes.has(oldName) && (!newThemeObject || newThemeObject.name !== oldName)) {
                         sessionLiveThemes.delete(oldName);
                     }
@@ -3382,9 +3532,16 @@ html[data-tm-opaque-panels="1"] body .swal2-popup {
                 // 直接打插件暴露的 /v1/themes/get 端点按名字取真实文件内容，
                 // 不依赖插件内部那个容易过期/对不上号的 lazyThemesArray 缓存。
                 // 插件不存在或请求失败时返回 null，调用方各自决定怎么兜底。
-                async function fetchFullThemeFromServer(name) {
+                async function fetchFullThemeFromServer(name, meta) {
                     if (!name) return null;
                     try {
+                        if (isLuker) {
+                            const entry = meta || entryFor(name);
+                            if (!entry) return null;
+                            const { readThemeDocument } = await import('/scripts/named-resource-read.js');
+                            const doc = await readThemeDocument(entry.name, { source: entry.source });
+                            return doc ? { ...doc, name } : null;
+                        }
                         const response = await fetch('/api/plugins/baibaoku/v1/themes/get', {
                             method: 'POST',
                             headers: getRequestHeaders(),
@@ -3669,13 +3826,13 @@ html[data-tm-opaque-panels="1"] body .swal2-popup {
 
                 const originalContainer = originalSelect.parentElement;
                 if (!originalContainer) return;
-                originalSelect.style.display = 'none';
+                if (!isLuker) originalSelect.style.display = 'none';
 
                 const managerPanel = document.createElement('div');
                 managerPanel.id = 'theme-manager-panel';
                 managerPanel.innerHTML = `
-                    <div id="theme-manager-header">
-                        <h4>🎨 主题美化管理</h4>
+                    <div id="theme-manager-header" role="button" tabindex="0" aria-controls="theme-manager-content">
+                        <h4><i class="fa-solid fa-palette"></i> 主题美化管理</h4>
                         <div id="native-buttons-container"></div>
                         <div id="theme-manager-toggle-icon" class="fa-solid fa-chevron-down"></div>
                     </div>
@@ -3689,38 +3846,38 @@ html[data-tm-opaque-panels="1"] body .swal2-popup {
                                 <div id="tm-current-theme-tags" class="tm-current-theme-tags"></div>
                             </div>
                             <div class="tm-current-theme-actions">
-                                <button id="tm-current-link-bg-btn" type="button" class="tm-current-action-btn" title="为当前主题绑定/更换/解绑背景图" aria-label="关联背景图">🔗</button>
-                                <button id="tm-current-fav-btn" type="button" class="tm-current-action-btn" title="收藏/取消收藏当前主题" aria-label="收藏或取消收藏当前主题">☆</button>
-                                <button id="tm-current-locate-btn" type="button" class="tm-current-action-btn" title="在列表或预览页中展开并定位当前主题" aria-label="定位当前主题">📍</button>
-                                <button id="tm-current-preview-btn" type="button" class="tm-current-action-btn" title="抓拍或管理当前主题预览图" aria-label="管理当前主题预览图">📷</button>
-                                <button id="tm-font-lock-btn" type="button" class="tm-current-action-btn" title="固定聊天消息正文字号与字形视觉补偿（不影响输入框与界面菜单）" aria-label="聊天正文字号固定">🔤</button>
-                                <button id="tm-opaque-shield-btn" type="button" class="tm-current-action-btn" title="界面防透底护眼开关（防止设置抽屉、背景页与扩展菜单透明透出主页文字）" aria-label="界面防透底开关">🛡️</button>
-                                <button id="tm-preview-settings-btn" type="button" class="tm-current-action-btn" title="自动抓拍开关与预览图缓存管理" aria-label="预览图缓存设置">⚙️</button>
+                                <button id="tm-current-link-bg-btn" type="button" class="tm-current-action-btn" title="为当前主题绑定/更换/解绑背景图" aria-label="关联背景图"><i class="fa-solid fa-link" aria-hidden="true"></i></button>
+                                <button id="tm-current-fav-btn" type="button" class="tm-current-action-btn" title="收藏/取消收藏当前主题" aria-label="收藏或取消收藏当前主题"><i class="fa-solid fa-star" aria-hidden="true"></i></button>
+                                <button id="tm-current-locate-btn" type="button" class="tm-current-action-btn" title="在列表或预览页中展开并定位当前主题" aria-label="定位当前主题"><i class="fa-solid fa-location-crosshairs" aria-hidden="true"></i></button>
+                                <button id="tm-current-preview-btn" type="button" class="tm-current-action-btn" title="抓拍或管理当前主题预览图" aria-label="管理当前主题预览图"><i class="fa-solid fa-camera" aria-hidden="true"></i></button>
+                                <button id="tm-font-lock-btn" type="button" class="tm-current-action-btn" title="固定聊天消息正文字号与字形视觉补偿（不影响输入框与界面菜单）" aria-label="聊天正文字号固定"><i class="fa-solid fa-font" aria-hidden="true"></i></button>
+                                <button id="tm-opaque-shield-btn" type="button" class="tm-current-action-btn" title="界面防透底护眼开关（防止设置抽屉、背景页与扩展菜单透明透出主页文字）" aria-label="界面防透底开关"><i class="fa-solid fa-shield-halved" aria-hidden="true"></i></button>
+                                <button id="tm-preview-settings-btn" type="button" class="tm-current-action-btn" title="设置与导入导出" aria-label="美化设置与导入导出"><i class="fa-solid fa-gear" aria-hidden="true"></i></button>
                             </div>
                         </div>
                         <div class="theme-manager-actions">
                             <div class="tm-search-row">
-                                <input type="search" id="theme-search-box" placeholder="🔍 搜索主题...">
+                                <input type="search" id="theme-search-box" placeholder="搜索美化" aria-label="搜索美化">
                                 <div class="theme-view-switch">
-                                    <button id="theme-gallery-toggle-btn" class="menu_button" type="button" title="切换为方块缩略图预览" aria-label="切换为方块缩略图预览"><i class="fa-solid fa-table-cells"></i><span>预览</span></button>
+                                    <button type="button" class="menu_button" id="theme-gallery-toggle-btn" title="预览" aria-label="预览"><i class="fa-solid fa-table-cells" aria-hidden="true"></i></button>
+                                    <button type="button" class="menu_button" id="tm-toggle-tools" title="收起操作栏" aria-label="收起操作栏"><i class="fa-solid fa-sliders" aria-hidden="true"></i></button>
                                 </div>
                             </div>
                             <div class="tm-button-grid">
-                                <button id="random-theme-btn" class="menu_button" title="随机应用一个主题">🎲 随机</button>
-                                <button id="day-night-profile-btn" class="menu_button" title="配置日夜自动切换">🌗 日夜切换</button>
-                                <button id="batch-edit-btn" class="menu_button" title="进入/退出批量编辑模式">🔧 批量编辑</button>
-                                <button id="batch-import-btn" class="menu_button" title="从文件批量导入主题">📂 批量导入</button>
-                                <button id="reorder-mode-btn" class="menu_button" title="调整文件夹顺序">🔄 调整顺序</button>
-                                <button id="expand-all-btn" class="menu_button" title="展开所有文件夹">全部展开</button>
-                                <button id="collapse-all-btn" class="menu_button" title="折叠所有文件夹">全部折叠</button>
-                                <button id="tm-export-settings-btn" class="menu_button" title="导出一个包含所有插件设置的配置文件，用于在不同设备间同步。">📤 导出配置</button>
-                                <button id="tm-import-settings-btn" class="menu_button" title="从配置文件中导入插件设置。">📥 导入配置</button>
+                                <button type="button" class="menu_button" id="random-theme-btn" title="随机切换" aria-label="随机切换"><i class="fa-solid fa-dice" aria-hidden="true"></i></button>
+                                <button type="button" class="menu_button" id="day-night-profile-btn" title="日夜切换" aria-label="日夜切换"><i class="fa-solid fa-circle-half-stroke" aria-hidden="true"></i></button>
+                                <button type="button" class="menu_button" id="batch-edit-btn" title="批量编辑" aria-label="批量编辑"><i class="fa-solid fa-list-check" aria-hidden="true"></i></button>
+                                <button type="button" class="menu_button" id="tm-fold" title="全部折叠" aria-label="全部折叠"><i class="fa-solid fa-angles-up" aria-hidden="true"></i></button>
+                                <select data-luker-select-skip id="tm-sort" aria-label="主题排序" title="主题排序">
+                                    <option value="default">默认排序</option><option value="latest">最新导入</option>
+                                    <option value="most">使用最多</option><option value="least">使用最少</option>
+                                </select>
                             </div>
                         </div>
                         <div id="tm-group-mode-bar" class="tm-group-mode-bar" aria-label="主题分组维度切换">
                             <div class="tm-group-mode-tabs">
-                                <button type="button" class="tm-group-tab selected" data-group-mode="custom" title="按主题原有文件夹标签分组">📁 原有分组</button>
-                                <button type="button" class="tm-group-tab" data-group-mode="color" title="自动识别「主题 + 绑定背景图」整体颜色分组">🎨 按色系</button>
+                                <button type="button" class="tm-group-tab selected" data-group-mode="custom" title="按主题原有文件夹标签分组"><i class="fa-solid fa-folder" aria-hidden="true"></i> 分组</button>
+                                <button type="button" class="tm-group-tab" data-group-mode="color" title="按界面配色分组"><i class="fa-solid fa-palette" aria-hidden="true"></i> 色系</button>
                             </div>
                             <div id="tm-color-granularity-box" class="tm-color-granularity-box" style="display:none;">
                                 <span id="tm-color-scan-status" class="tm-color-scan-status" hidden></span>
@@ -3728,23 +3885,25 @@ html[data-tm-opaque-panels="1"] body .swal2-popup {
                                     <button type="button" class="tm-gran-btn" data-color-gran="6" title="粗略按 6 大色系归类">6色</button>
                                     <button type="button" class="tm-gran-btn selected" data-color-gran="12" title="详细按 12 色系归类">12色</button>
                                 </div>
-                                <button type="button" id="tm-recalc-colors-btn" class="tm-recalc-colors-btn" title="重新识别全部主题与绑定背景图的整体颜色">🔄</button>
+                                <button type="button" id="tm-recalc-colors-btn" class="tm-recalc-colors-btn" title="重新识别全部主题与绑定背景图的整体颜色"><i class="fa-solid fa-rotate" aria-hidden="true"></i></button>
                             </div>
                         </div>
                         <div id="batch-actions-bar" style="display:none;" data-mode="theme">
-                            <button id="batch-add-tag-btn">➕ 添加标签</button>
-                            <button id="batch-move-tag-btn">➡️ 移动到分类</button>
-                            <button id="batch-delete-tag-btn">❌ 移除标签</button>
-                            <button id="batch-dissolve-btn">🗂️ 解散选中文件夹</button> 
-                            <button id="batch-delete-btn">🗑️ 删除选中</button>
+                            <button id="batch-add-tag-btn" title="添加标签" aria-label="添加标签"><i class="fa-solid fa-tags" aria-hidden="true"></i></button>
+                            <button id="batch-move-tag-btn" title="移动到分类" aria-label="移动到分类"><i class="fa-solid fa-folder-open" aria-hidden="true"></i></button>
+                            <button id="batch-delete-tag-btn" title="移除标签" aria-label="移除标签"><i class="fa-solid fa-tag" aria-hidden="true"></i></button>
+                            <button id="batch-dissolve-btn" title="解散选中文件夹" aria-label="解散选中文件夹"><i class="fa-solid fa-folder-minus" aria-hidden="true"></i></button>
+                            <button id="batch-delete-btn" title="删除选中" aria-label="删除选中"><i class="fa-solid fa-trash-can" aria-hidden="true"></i></button>
                         </div>
                         <div class="theme-content"></div>
                     </div>`;
-                originalContainer.prepend(managerPanel);
-                
-                const nativeButtonsContainer = managerPanel.querySelector('#native-buttons-container');
-                nativeButtonsContainer.appendChild(updateButton);
-                nativeButtonsContainer.appendChild(saveAsButton);
+                if (isLuker) {
+                    originalContainer.before(managerPanel);
+                    managerPanel.querySelector('#native-buttons-container').remove();
+                } else {
+                    originalContainer.prepend(managerPanel);
+                    managerPanel.querySelector('#native-buttons-container').append(updateButton, saveAsButton);
+                }
                 
                 const header = managerPanel.querySelector('#theme-manager-header');
                 const content = managerPanel.querySelector('#theme-manager-content');
@@ -3755,10 +3914,30 @@ html[data-tm-opaque-panels="1"] body .swal2-popup {
                 const searchBox = managerPanel.querySelector('#theme-search-box');
                 const randomBtn = managerPanel.querySelector('#random-theme-btn');
                 const dayNightProfileBtn = managerPanel.querySelector('#day-night-profile-btn');
-                const batchImportBtn = managerPanel.querySelector('#batch-import-btn');
-                const reorderModeBtn = managerPanel.querySelector('#reorder-mode-btn');
-                const expandAllBtn = managerPanel.querySelector('#expand-all-btn');
-                const collapseAllBtn = managerPanel.querySelector('#collapse-all-btn');
+                const foldBtn = managerPanel.querySelector('#tm-fold');
+                const sortSelect = managerPanel.querySelector('#tm-sort');
+                const toolsBtn = managerPanel.querySelector('#tm-toggle-tools');
+                const toolsGrid = managerPanel.querySelector('.tm-button-grid');
+                sortSelect.value = sortMode;
+                sortSelect.addEventListener('change', () => {
+                    sortMode = sortSelect.value;
+                    saveJSON(SORT_KEY, sortMode);
+                    galleryPage = 1;
+                    contentWrapper.scrollTop = 0;
+                    buildThemeUI();
+                });
+                function setToolsCollapsed(hidden) {
+                    toolsGrid.hidden = hidden;
+                    managerPanel.classList.toggle('tm-tools-hidden', hidden);
+                    toolsBtn.title = hidden ? '展开操作栏' : '收起操作栏';
+                    toolsBtn.setAttribute('aria-label', toolsBtn.title);
+                    toolsBtn.setAttribute('aria-expanded', String(!hidden));
+                }
+                setToolsCollapsed(loadJSON(TOOLS_KEY, false));
+                toolsBtn.addEventListener('click', () => {
+                    setToolsCollapsed(!toolsGrid.hidden);
+                    saveJSON(TOOLS_KEY, toolsGrid.hidden);
+                });
                 const galleryToggleBtn = managerPanel.querySelector('#theme-gallery-toggle-btn');
                 const currentThemeNameEl = managerPanel.querySelector('#tm-current-theme-name');
                 const currentThemeTagsEl = managerPanel.querySelector('#tm-current-theme-tags');
@@ -3863,9 +4042,7 @@ html[data-tm-opaque-panels="1"] body .swal2-popup {
                     }
 
                     const randomThemeName = candidates[Math.floor(Math.random() * candidates.length)].name;
-                    await ensureNativeThemeFresh(randomThemeName);
-                    originalSelect.value = randomThemeName;
-                    originalSelect.dispatchEvent(new Event('change'));
+                    if (!await switchTheme(randomThemeName)) return;
                     const disp = randomThemeName.replace(/\[.*?\]/g, '').trim() || randomThemeName;
                     toastr.info(`🎲 已随机切换至：${disp}`);
                 }
@@ -3992,9 +4169,7 @@ html[data-tm-opaque-panels="1"] body .swal2-popup {
                     if (originalSelect.value === targetTheme) return;
 
                     try {
-                        await ensureNativeThemeFresh(targetTheme);
-                        originalSelect.value = targetTheme;
-                        originalSelect.dispatchEvent(new Event('change'));
+                        if (!await switchTheme(targetTheme)) return;
                     } catch (error) {
                         console.error('应用日夜主题失败:', error);
                         toastr.error(`切换日夜主题失败：${error.message}`);
@@ -4012,6 +4187,12 @@ html[data-tm-opaque-panels="1"] body .swal2-popup {
                     if (!oldName || !newName || oldName === newName) return;
 
                     // 1. 迁移 IndexedDB 预览图（含手动上传、粘贴与自动抓拍）
+                    if (lastActive === oldName) lastActive = newName;
+                    if (Object.hasOwn(usage, oldName)) {
+                        usage[newName] = usage[oldName];
+                        delete usage[oldName];
+                        saveJSON(STATS_KEY, usage);
+                    }
                     await renameThemePreviewImage(oldName, newName);
 
                     // 2. 迁移收藏夹
@@ -4695,45 +4876,22 @@ html[data-tm-opaque-panels="1"] body .swal2-popup {
 
                 installNativeBackgroundBulkDelete();
 
-                function saveCategoryOrder() {
-                    const newOrder = Array.from(contentWrapper.querySelectorAll('.theme-category'))
-                        .map(div => div.dataset.categoryName)
-                        .filter(name => name && name !== '⭐ 收藏夹' && name !== '未分类');
-                    saveJSON(CATEGORY_ORDER_KEY, newOrder);
-                    toastr.info('文件夹顺序已保存。');
+                function setCollapsed(isCollapsed) {
+                    content.hidden = isCollapsed;
+                    header.setAttribute('aria-expanded', String(!isCollapsed));
+                    toggleIcon.classList.toggle('collapsed', isCollapsed);
+                    saveCollapseFlag(isCollapsed);
+                    if (!isCollapsed && hasInitializedThemeList && themeGroupMode === 'color' && !isScanningThemeColors) {
+                        ensureAllThemeColorsClassified();
+                    }
                 }
 
-                function setCollapsed(isCollapsed, animate = false) {
-                    if (isCollapsed) {
-                        if (animate) {
-                            content.style.maxHeight = content.scrollHeight + 'px';
-                            requestAnimationFrame(() => {
-                                content.style.maxHeight = '0px';
-                                content.style.paddingTop = '0px';
-                                content.style.paddingBottom = '0px';
-                                content.style.fontSize = '0';
-                            });
-                        } else {
-                            content.style.maxHeight = '0px';
-                            content.style.paddingTop = '0px';
-                            content.style.paddingBottom = '0px';
-                            content.style.fontSize = '0';
-                        }
-                        toggleIcon.classList.add('collapsed');
-                        saveCollapseFlag(true);
-                    } else {
-                        content.style.paddingTop = '';
-                        content.style.paddingBottom = '';
-                        content.style.fontSize = '';
-                        if (animate) {
-                            content.style.maxHeight = content.scrollHeight + 'px';
-                            setTimeout(() => { content.style.maxHeight = ''; }, 300);
-                        } else {
-                            content.style.maxHeight = '';
-                        }
-                        toggleIcon.classList.remove('collapsed');
-                        saveCollapseFlag(false);
-                    }
+                function refreshFoldButton() {
+                    const expanded = Array.from(contentWrapper.querySelectorAll('.theme-list')).some(list => list.style.display !== 'none');
+                    foldBtn.title = expanded ? '全部折叠' : '全部展开';
+                    foldBtn.setAttribute('aria-label', foldBtn.title);
+                    foldBtn.setAttribute('aria-expanded', String(expanded));
+                    foldBtn.firstElementChild.className = expanded ? 'fa-solid fa-angles-up' : 'fa-solid fa-angles-down';
                 }
 
                 function updateGroupModeBarUI() {
@@ -4759,9 +4917,8 @@ html[data-tm-opaque-panels="1"] body .swal2-popup {
                     if (themesList.length === 0) return;
 
                     // 先确保旧主题的 180B 配色摘要已就绪（只跑一次，零内存驻留）
-                    const missingSummary = themesList.some(name => !Object.prototype.hasOwnProperty.call(persistedPaletteSummaries, name));
-                    if (missingSummary && !isSyncingOfflinePalettes) {
-                        hasAttemptedAutoPaletteSync = true;
+                    const entries = isLuker ? new Map(nativeThemes.list().map(entry => [entry.key, entry])) : null;
+                    if (!isLuker && !isSyncingOfflinePalettes && themesList.some(name => !persistedPaletteSummaries[name])) {
                         await syncAllOfflineThemePalettesOnce({ silent: true });
                     }
                     if (runId !== colorScanRunId) return;
@@ -4777,24 +4934,43 @@ html[data-tm-opaque-panels="1"] body .swal2-popup {
                     }
 
                     isScanningThemeColors = true;
+                    let failed = 0;
                     const total = pending.length;
-                    const CHUNK_SIZE = 10;
+                    const CHUNK_SIZE = isLuker ? 3 : 10;
                     try {
                         for (let i = 0; i < total; i += CHUNK_SIZE) {
                             if (runId !== colorScanRunId) return;
+                            if (content.hidden || themeGroupMode !== 'color') return;
                             const slice = pending.slice(i, i + CHUNK_SIZE);
                             if (colorScanStatusEl) {
                                 colorScanStatusEl.hidden = false;
                                 colorScanStatusEl.textContent = `识色 ${Math.min(total, i + slice.length)}/${total}`;
                             }
-                            await Promise.all(slice.map(name => classifySingleThemeColor(name, { force })));
+                            await Promise.all(slice.map(async name => {
+                                if (isLuker && (force || !persistedPaletteSummaries[name])) {
+                                    const doc = await fetchFullThemeFromServer(name, entries.get(name));
+                                    if (runId !== colorScanRunId) return;
+                                    if (!doc) {
+                                        failed++;
+                                        return;
+                                    }
+                                    persistedPaletteSummaries[name] = summarizeThemeColorsOnly(doc);
+                                    queueSavePaletteSummaries();
+                                }
+                                await classifySingleThemeColor(name, { force });
+                            }));
                             await new Promise(r => setTimeout(r, 12));
                         }
                         try {
                             localStorage.setItem(THEME_COLOR_CACHE_KEY, JSON.stringify(themeColorCache));
                         } catch (_fe) { /* ignore quota */ }
                         if (runId === colorScanRunId && themeGroupMode === 'color' && hasInitializedThemeList) {
+                            resolvedThemePaletteCache.clear();
                             await buildThemeUI();
+                        }
+                        if (force && runId === colorScanRunId) {
+                            if (failed) toastr.warning(failed + ' 套主题未能读取，已保留原有配色');
+                            else toastr.success('色系已更新');
                         }
                     } finally {
                         if (runId === colorScanRunId) {
@@ -5219,7 +5395,8 @@ html[data-tm-opaque-panels="1"] body .swal2-popup {
                                 rememberSessionLiveTheme(newName, newThemeObject);
                                 syncNativeThemeCache(oldName, newThemeObject);
                                 await saveTheme(newThemeObject);
-                                await deleteTheme(oldName);
+                                markRecentlyDeleted(recentlyDeletedThemes, oldName);
+                                await apiRequest('themes/delete', 'POST', { name: oldName });
                             } catch (err) {
                                 console.error(`[Theme Manager] 后台保存移动主题「${oldName} -> ${newName}」失败:`, err);
                                 toastr.error(`后台同步主题「${newName}」失败：${err.message}`);
@@ -5275,23 +5452,21 @@ html[data-tm-opaque-panels="1"] body .swal2-popup {
                     }
 
                     // 阶段 1：前端乐观瞬移（<50ms 立即更新下拉框、全部绑定关系与列表界面，无需干等 5 秒 API 全量读取！）
+                    let moved = 0;
                     for (const { oldName, newName } of renamePairs) {
-                        markRecentlyDeleted(recentlyDeletedThemes, oldName);
-                        manualUpdateOriginalSelect('rename', oldName, newName);
-                        renameSessionLiveThemeKey(oldName, newName);
-                        reapplyIfActiveThemeChanged(oldName, newName);
-                        await migrateThemeIdentity(oldName, newName);
+                        if (await commitRename(oldName, newName)) moved++;
                     }
+                    if (!moved) return false;
                     knownSelectThemeNames = new Set(Array.from(originalSelect.options).map(o => o.value).filter(Boolean));
                     await buildThemeUI();
 
                     const destLabel = isUncategorizedTarget ? '未分类' : cleanFolder;
                     toastr.success(renamePairs.length === 1
                         ? `⚡ 已移至「${destLabel}」`
-                        : `⚡ 已将 ${renamePairs.length} 个主题移至「${destLabel}」`);
+                        : `⚡ 已将 ${moved} 个主题移至「${destLabel}」`);
 
                     // 阶段 2：后台静默异步写盘（35秒内连续移多个主题共享同一份临时字典，瞬间落盘且不卡界面！）
-                    enqueueBackgroundServerRenames(renamePairs);
+                    if (!isLuker) enqueueBackgroundServerRenames(renamePairs);
                     armUiActionCooldown(380);
                     return true;
                 }
@@ -5727,33 +5902,23 @@ html[data-tm-chat-font-lock="1"] body #chat .mes .mes_text span:not([class*="fa-
                     const toggleLabel = isGallery ? '切换为文件夹列表模式' : '切换为方块缩略图预览模式';
                     galleryToggleBtn.title = toggleLabel;
                     galleryToggleBtn.setAttribute('aria-label', toggleLabel);
-                    galleryToggleBtn.innerHTML = isGallery
-                        ? '<i class="fa-solid fa-folder-tree"></i><span>列表</span>'
-                        : '<i class="fa-solid fa-table-cells"></i><span>预览</span>';
-                    reorderModeBtn.disabled = isGallery || isColorMode;
-                    expandAllBtn.disabled = isGallery;
-                    collapseAllBtn.disabled = isGallery;
+                    galleryToggleBtn.innerHTML = isGallery ? '<i class="fa-solid fa-folder-tree" aria-hidden="true"></i>' : '<i class="fa-solid fa-table-cells" aria-hidden="true"></i>';
+                    foldBtn.hidden = isGallery;
                     updateGroupModeBarUI();
                 }
 
                 async function setThemeViewMode(nextMode) {
                     const mode = nextMode === 'gallery' ? 'gallery' : 'folders';
                     if (themeViewMode === mode) return;
-                    if (mode === 'gallery' && isReorderMode) {
-                        isReorderMode = false;
-                        managerPanel.classList.remove('reorder-mode');
-                        reorderModeBtn.classList.remove('selected');
-                        reorderModeBtn.textContent = '🔄 调整顺序';
-                    }
                     themeViewMode = mode;
                     if (mode === 'gallery') galleryPage = 1;
                     saveJSON(THEME_VIEW_MODE_KEY, themeViewMode);
                     updateThemeViewControls();
                     await buildThemeUI();
-                    if (searchBox.value) searchBox.dispatchEvent(new Event('input'));
                 }
 
                 async function renderThemeGallery(allThemes, sortedCategories) {
+                    const renderId = ++galleryRenderId;
                     const isColorMode = themeGroupMode === 'color';
                     const themeColorGroupMap = new Map();
                     if (isColorMode) {
@@ -5852,10 +6017,15 @@ html[data-tm-chat-font-lock="1"] body #chat .mes .mes_text span:not([class*="fa-
                         return { theme, imageUrl: null, palette };
                     }));
 
+                    if (renderId !== galleryRenderId || themeViewMode !== 'gallery') {
+                        for (const entry of previewEntries) if (entry.imageUrl) URL.revokeObjectURL(entry.imageUrl);
+                        return;
+                    }
                     previewEntries.forEach(({ theme, imageUrl, palette }) => {
                         const card = document.createElement('article');
                         card.className = 'theme-item theme-gallery-card';
                         card.dataset.value = theme.value;
+                        if (theme.builtin) card.classList.add('tm-builtin');
                         card.tabIndex = 0;
                         const isFavorited = favorites.includes(theme.value);
                         const boundBgName = themeBackgroundBindings[theme.value] || '';
@@ -5871,13 +6041,13 @@ html[data-tm-chat-font-lock="1"] body #chat .mes .mes_text span:not([class*="fa-
                             <div class="theme-gallery-media">
                                 ${previewMarkup}
                                 <div class="theme-gallery-quick-actions">
-                                    <button type="button" class="link-bg-btn ${isBound ? 'linked' : ''}" title="${linkTitle}">🔗</button>
-                                    <button type="button" class="preview-btn ${imageUrl ? 'has-preview' : ''}" title="${imageUrl ? '查看、重拍或更换预览图' : '抓拍、粘贴或上传预览图'}">📷</button>
-                                    <button type="button" class="favorite-btn" title="收藏">${isFavorited ? '★' : '☆'}</button>
+                                    <button type="button" class="link-bg-btn ${isBound ? 'linked' : ''}" title="${linkTitle}"><i class="fa-solid fa-link" aria-hidden="true"></i></button>
+                                    <button type="button" class="preview-btn ${imageUrl ? 'has-preview' : ''}" title="${imageUrl ? '查看、重拍或更换预览图' : '抓拍、粘贴或上传预览图'}"><i class="fa-solid fa-camera" aria-hidden="true"></i></button>
+                                    <button type="button" class="favorite-btn" title="收藏或取消收藏" aria-pressed="${isFavorited}"><i class="${isFavorited ? 'fa-solid' : 'fa-regular'} fa-star"></i></button>
                                 </div>
                             </div>
                             <div class="theme-gallery-caption">
-                                <span class="theme-item-name" title="${escapeHtml(theme.value)}">${safeDisplay}</span>
+                                <span class="theme-item-name" title="${escapeHtml(theme.value)}">${safeDisplay}</span>${countBadge(theme.value)}
                                 <span class="theme-gallery-active-dot" title="当前正在使用"></span>
                             </div>`;
                         galleryGrid.appendChild(card);
@@ -5922,11 +6092,22 @@ html[data-tm-chat-font-lock="1"] body #chat .mes .mes_text span:not([class*="fa-
                     contentWrapper.appendChild(galleryView);
                 }
 
+                let galleryRenderId = 0;
                 async function redrawThemeGallery() {
                     revokeGalleryPreviewUrls();
                     contentWrapper.innerHTML = '';
                     await renderThemeGallery(allParsedThemes, gallerySortedCategories);
                     updateActiveState();
+                }
+
+                const rowObserver = new IntersectionObserver(entries => {
+                    for (const { target, isIntersecting } of entries) {
+                        if (isIntersecting && target.isConnected && !content.hidden) target.renderRows();
+                    }
+                }, { root: contentWrapper, rootMargin: '180px 0px' });
+
+                function countBadge(key) {
+                    return '<small class="tm-usage" title="使用次数">' + usageCount(key) + ' 次</small>';
                 }
 
                 let buildThemeUIPromise = null;
@@ -5949,6 +6130,7 @@ html[data-tm-chat-font-lock="1"] body #chat .mes .mes_text span:not([class*="fa-
 
                 async function buildThemeUICore() {
                     const scrollTop = contentWrapper.scrollTop;
+                    rowObserver.disconnect();
                     revokeGalleryPreviewUrls();
                     contentWrapper.innerHTML = '正在加载主题...';
                     try {
@@ -5958,22 +6140,20 @@ html[data-tm-chat-font-lock="1"] body #chat .mes .mes_text span:not([class*="fa-
                         recordCurrentActiveThemePaletteFromMemory();
                         contentWrapper.innerHTML = '';
 
+                        const builtins = new Set(isLuker ? nativeThemes.list().filter(t => t.builtin).map(t => t.key) : []);
                         allParsedThemes = Array.from(originalSelect.options).map(option => {
                             const themeName = option.value;
                             if (!themeName) return null;
                             const tags = getTagsFromThemeName(themeName);
                             const displayName = themeName.replace(/\[.*?\]/g, '').trim() || themeName;
-                            return { value: themeName, display: displayName, tags: tags };
+                            return { value: themeName, display: displayName, tags, builtin: builtins.has(themeName) };
                         }).filter(Boolean);
 
+                        sortThemes(allParsedThemes);
                         await autoHealOrphanedPreviewsAndBindings(allParsedThemes);
                         updateGroupModeBarUI();
-                        if (hasInitializedThemeList) {
-                            if (themeGroupMode === 'color') {
-                                ensureAllThemeColorsClassified({ force: false });
-                            } else if (themeViewMode === 'gallery') {
-                                scheduleAutoPaletteIndexIfNeeded();
-                            }
+                        if (hasInitializedThemeList && themeGroupMode === 'color' && !content.hidden && !isScanningThemeColors) {
+                            ensureAllThemeColorsClassified();
                         }
 
                         const allCategories = new Set(allParsedThemes.flatMap(t => t.tags));
@@ -5983,7 +6163,7 @@ html[data-tm-chat-font-lock="1"] body #chat .mes .mes_text span:not([class*="fa-
                         const newCategories = Array.from(allCategories).filter(cat => !savedOrderSet.has(cat) && cat !== '未分类' && cat !== '⭐ 收藏夹');
 
                         const currentOrder = [...savedOrder.filter(cat => allCategories.has(cat)), ...newCategories.sort((a, b) => a.localeCompare(b, 'zh-CN'))];
-                        saveJSON(CATEGORY_ORDER_KEY, currentOrder);
+                        if (JSON.stringify(currentOrder) !== JSON.stringify(savedOrder)) saveJSON(CATEGORY_ORDER_KEY, currentOrder);
                         
                         const categoryOrderMap = new Map(currentOrder.map((cat, index) => [cat, index]));
                         
@@ -6019,12 +6199,19 @@ html[data-tm-chat-font-lock="1"] body #chat .mes .mes_text span:not([class*="fa-
                             ? ['⭐ 收藏夹', ...getActiveColorDefs(colorGranularity).map(d => d.id)]
                             : sortedCategories;
 
-                        effectiveListCategories.forEach(category => {
-                            const themesInCategory = (category === '⭐ 收藏夹')
-                                ? allParsedThemes.filter(t => favorites.includes(t.value))
-                                : (isColorMode
-                                    ? allParsedThemes.filter(t => themeColorGroupMap.get(t.value) === category)
-                                    : allParsedThemes.filter(t => t.tags.includes(category)));
+                        const groups = new Map(effectiveListCategories.map(key => [key, []]));
+                        const term = searchBox.value.trim().toLowerCase();
+                        const favSet = new Set(favorites);
+                        for (const theme of allParsedThemes) {
+                            if (term && !theme.display.toLowerCase().includes(term)) continue;
+                            if (favSet.has(theme.value)) groups.get('⭐ 收藏夹').push(theme);
+                            const keys = isColorMode ? [themeColorGroupMap.get(theme.value)] : theme.tags;
+                            for (const key of new Set(keys)) {
+                                if (key !== '⭐ 收藏夹') groups.get(key)?.push(theme);
+                            }
+                        }
+                        groups.forEach((themesInCategory, category) => {
+                            if (term && !themesInCategory.length) return;
                             if (themesInCategory.length === 0 && (isColorMode ? category !== '⭐ 收藏夹' : (category !== '未分类' && category !== '⭐ 收藏夹'))) return;
 
                             const categoryDiv = document.createElement('div');
@@ -6035,7 +6222,6 @@ html[data-tm-chat-font-lock="1"] body #chat .mes .mes_text span:not([class*="fa-
 
                             const isEditableCustomFolder = !isColorMode && category !== '未分类' && category !== '⭐ 收藏夹';
                             title.dataset.editableFolder = isEditableCustomFolder ? '1' : '0';
-                            title.draggable = Boolean(isEditableCustomFolder && isReorderMode);
 
                             let titleHTML = '';
                             if (isEditableCustomFolder) {
@@ -6050,12 +6236,8 @@ html[data-tm-chat-font-lock="1"] body #chat .mes .mes_text span:not([class*="fa-
                             if (isEditableCustomFolder) {
                                 titleHTML += `
                                     <div class="folder-buttons">
-                                        <button class="rename-folder-btn" title="重命名文件夹">✏️</button>
-                                        <button class="dissolve-folder-btn" title="解散此文件夹">解散</button>
-                                    </div>
-                                    <div class="folder-reorder-buttons">
-                                        <button class="move-folder-up-btn" title="上移">🔼</button>
-                                        <button class="move-folder-down-btn" title="下移">🔽</button>
+                                        <button class="rename-folder-btn" title="重命名文件夹"><i class="fa-solid fa-pen" aria-hidden="true"></i></button>
+                                        <button class="dissolve-folder-btn" title="解散此文件夹"><i class="fa-solid fa-folder-minus" aria-hidden="true"></i></button>
                                     </div>
                                 `;
                             }
@@ -6063,45 +6245,66 @@ html[data-tm-chat-font-lock="1"] body #chat .mes .mes_text span:not([class*="fa-
 
                             const list = document.createElement('ul');
                             list.className = 'theme-list';
-                            list.style.display = collapsedFolders.has(category) ? 'none' : 'block';
+                            list.style.display = !term && collapsedFolders.has(category) ? 'none' : 'block';
 
-                            themesInCategory.forEach(theme => {
-                                const item = document.createElement('li');
-                                item.className = 'theme-item';
-                                item.dataset.value = theme.value;
-                                const isFavorited = favorites.includes(theme.value);
-                                const starCharacter = isFavorited ? '★' : '☆';
-                                const isBound = !!themeBackgroundBindings[theme.value];
-                                const hasPreview = themesWithPreviewImage.has(theme.value);
+                            // Reserve space without constructing offscreen buttons and previews.
+                            for (let i = 0; i < themesInCategory.length; i += 12) {
+                                const rows = themesInCategory.slice(i, i + 12);
+                                const placeholder = document.createElement('li');
+                                placeholder.className = 'tm-pending';
+                                placeholder.style.height = rows.length * (window.innerWidth < 600 ? 82 : 46) + 'px';
+                                placeholder.renderRows = () => {
+                                    rowObserver.unobserve(placeholder);
+                                    const fragment = document.createDocumentFragment();
+                                    const active = getCurrentActiveThemeName();
+                                    rows.forEach(theme => {
+                                        const item = document.createElement('li');
+                                        item.className = 'theme-item';
+                                        item.dataset.value = theme.value;
+                                        const isFavorited = favorites.includes(theme.value);
+                                        const isBound = !!themeBackgroundBindings[theme.value];
+                                        const hasPreview = themesWithPreviewImage.has(theme.value);
 
-                                item.innerHTML = `
-                                    <span class="theme-item-name">${theme.display}</span>
-                                    <div class="theme-item-buttons">
-                                        <button type="button" class="link-bg-btn ${isBound ? 'linked' : ''}" title="关联背景图">🔗</button>
-                                        <button type="button" class="unbind-bg-btn" style="display: ${isBound ? 'inline-block' : 'none'}" title="解绑背景">🚫</button>
-                                        <button type="button" class="preview-btn ${hasPreview ? 'has-preview' : ''}" title="${hasPreview ? '预览图（点击查看/替换）' : '预览图（点击上传）'}">📷</button>
-                                        <button type="button" class="favorite-btn" title="收藏">${starCharacter}</button>
-                                        <button type="button" class="move-category-btn" title="移动到分类文件夹">📁</button>
-                                        <button type="button" class="rename-btn" title="重命名">✏️</button>
-                                        <button type="button" class="delete-btn" title="删除">🗑️</button>
-                                    </div>`;
-                                list.appendChild(item);
-                            });
+                                        item.innerHTML = `
+                                            <span class="theme-item-name">${escapeHtml(theme.display)}</span>${countBadge(theme.value)}
+                                            <div class="theme-item-buttons">
+                                                <button type="button" class="link-bg-btn ${isBound ? 'linked' : ''}" title="关联背景图"><i class="fa-solid fa-link" aria-hidden="true"></i></button>
+                                                <button type="button" class="unbind-bg-btn" style="display: ${isBound ? 'inline-block' : 'none'}" title="解绑背景"><i class="fa-solid fa-link-slash" aria-hidden="true"></i></button>
+                                                <button type="button" class="preview-btn ${hasPreview ? 'has-preview' : ''}" title="${hasPreview ? '预览图（点击查看/替换）' : '预览图（点击上传）'}"><i class="fa-solid fa-camera" aria-hidden="true"></i></button>
+                                                <button type="button" class="favorite-btn" title="收藏或取消收藏" aria-pressed="${isFavorited}"><i class="${isFavorited ? 'fa-solid' : 'fa-regular'} fa-star"></i></button>
+                                                <button type="button" class="move-category-btn" title="移动到分类文件夹"><i class="fa-solid fa-folder-open" aria-hidden="true"></i></button>
+                                                <button type="button" class="rename-btn" title="重命名"><i class="fa-solid fa-pen" aria-hidden="true"></i></button>
+                                                <button type="button" class="delete-btn" title="删除"><i class="fa-solid fa-trash-can" aria-hidden="true"></i></button>
+                                            </div>`;
+                                        item.classList.toggle('active', theme.value === active);
+                                        item.classList.toggle('selected-for-batch', selectedForBatch.has(theme.value));
+                                        if (theme.builtin) item.classList.add('tm-builtin');
+                                        fragment.appendChild(item);
+                                    });
+                                    placeholder.replaceWith(fragment);
+                                };
+                                placeholder.includesTheme = key => rows.some(t => t.value === key);
+                                list.appendChild(placeholder);
+                                rowObserver.observe(placeholder);
+                            }
 
                             categoryDiv.appendChild(title);
                             categoryDiv.appendChild(list);
                             contentWrapper.appendChild(categoryDiv);
                         });
                         
+                        refreshFoldButton();
                         contentWrapper.scrollTop = scrollTop;
                         updateActiveState();
 
                     } catch (err) {
+                        console.error('美化列表加载失败', err);
                         contentWrapper.innerHTML = '加载主题失败，请检查浏览器控制台获取更多信息。';
                     }
                 }
 
                 function getCurrentActiveThemeName() {
+                    if (isLuker) return nativeThemes.getActive()?.key || '';
                     return originalSelect.value || (powerUserSettings && powerUserSettings.theme) || '';
                 }
 
@@ -6111,7 +6314,7 @@ html[data-tm-chat-font-lock="1"] body #chat .mes .mes_text span:not([class*="fa-
                         currentThemeNameEl.textContent = '未选择主题';
                         currentThemeNameEl.title = '';
                         currentThemeTagsEl.replaceChildren();
-                        currentFavBtn.textContent = '☆';
+                        currentFavBtn.innerHTML = '<i class="fa-regular fa-star"></i>';
                         currentFavBtn.classList.remove('is-favorited');
                         currentPreviewBtn.classList.remove('has-preview');
                         return;
@@ -6122,7 +6325,7 @@ html[data-tm-chat-font-lock="1"] body #chat .mes .mes_text span:not([class*="fa-
                     const isFavorited = favorites.includes(currentValue);
                     const hasPreview = themesWithPreviewImage.has(currentValue);
 
-                    currentThemeNameEl.textContent = displayName;
+                    currentThemeNameEl.textContent = displayName + ' · ' + usageCount(currentValue) + ' 次';
                     currentThemeNameEl.title = `当前完整主题名：${currentValue}`;
 
                     currentThemeTagsEl.replaceChildren();
@@ -6136,7 +6339,8 @@ html[data-tm-chat-font-lock="1"] body #chat .mes .mes_text span:not([class*="fa-
                         currentThemeTagsEl.appendChild(chip);
                     });
 
-                    currentFavBtn.textContent = isFavorited ? '★' : '☆';
+                    currentFavBtn.firstElementChild.className = (isFavorited ? 'fa-solid' : 'fa-regular') + ' fa-star';
+                    currentFavBtn.setAttribute('aria-pressed', String(isFavorited));
                     currentFavBtn.classList.toggle('is-favorited', isFavorited);
                     currentFavBtn.title = isFavorited ? '已收藏（点击从收藏夹移除）' : '一键收藏当前主题';
 
@@ -6167,16 +6371,18 @@ html[data-tm-chat-font-lock="1"] body #chat .mes .mes_text span:not([class*="fa-
                     }
 
                     previewSettingsBtn.classList.toggle('auto-capture-on', Boolean(autoCapturePreview));
-                    previewSettingsBtn.title = autoCapturePreview
-                        ? '预览图设置（使用后自动抓拍：已开启）'
-                        : '预览图设置（使用后自动抓拍：已关闭）';
+                    previewSettingsBtn.title = '美化设置与导入导出';
                 }
 
                 function updateActiveState() {
                     const currentValue = getCurrentActiveThemeName();
-                    managerPanel.querySelectorAll('.theme-item').forEach(item => {
-                        item.classList.toggle('active', item.dataset.value === currentValue);
-                    });
+                    for (const item of contentWrapper.querySelectorAll('.theme-item.active')) {
+                        if (item.dataset.value !== currentValue) item.classList.remove('active');
+                    }
+                    for (const item of contentWrapper.querySelectorAll('.theme-item[data-value="' + cssEscapeSafe(currentValue) + '"]')) {
+                        item.classList.add('active');
+                        item.querySelector('.tm-usage').textContent = usageCount(currentValue) + ' 次';
+                    }
                     updateCurrentThemeBar();
                 }
 
@@ -6264,11 +6470,8 @@ html[data-tm-chat-font-lock="1"] body #chat .mes .mes_text span:not([class*="fa-
                         await refreshPreviewImageKeysCache();
                         await buildThemeUI();
                         hasInitializedThemeList = true;
-                        if (content.style.maxHeight !== '0px' && content.style.maxHeight !== '') {
-                            content.style.maxHeight = '';
-                        }
                         // 抽屉打开后：1) 后台单次建立全部旧主题的 180B 真实配色缓存并立即释放内存；2) 若当前正在使用的主题尚无预览图且已在角色聊天内，自动静默抓拍
-                        scheduleAutoPaletteIndexIfNeeded();
+                        if (themeGroupMode === 'color' && !content.hidden) ensureAllThemeColorsClassified();
                         scheduleAutoCaptureForActiveTheme(getCurrentActiveThemeName(), 850);
                     })().finally(() => {
                         initThemeListPromise = null;
@@ -6353,8 +6556,12 @@ html[data-tm-chat-font-lock="1"] body #chat .mes .mes_text span:not([class*="fa-
                         list.style.display = 'block';
                         const collapsedFolders = loadJSON(COLLAPSED_FOLDERS_KEY, []).filter(name => name !== catName);
                         saveJSON(COLLAPSED_FOLDERS_KEY, collapsedFolders);
+                        refreshFoldButton();
                     }
 
+                    for (const chunk of list.querySelectorAll('.tm-pending')) {
+                        if (chunk.includesTheme(currentValue)) chunk.renderRows();
+                    }
                     const targetItem = Array.from(categoryDiv.querySelectorAll('.theme-item'))
                         .find(item => item.dataset.value === currentValue);
                     if (targetItem) {
@@ -6375,7 +6582,7 @@ html[data-tm-chat-font-lock="1"] body #chat .mes .mes_text span:not([class*="fa-
                     popupContent.className = 'tm-preview-dialog';
 
                     const heading = document.createElement('h4');
-                    heading.textContent = `🖼️ 预览图 · ${displayName} (v1.0.1)`;
+                    heading.textContent = `🖼️ 预览图 · ${displayName} (v1.0.1 · Luker 0.1)`;
                     const stage = document.createElement('div');
                     stage.className = 'tm-preview-stage';
                     const statusHint = document.createElement('p');
@@ -6450,9 +6657,7 @@ html[data-tm-chat-font-lock="1"] body #chat .mes .mes_text span:not([class*="fa-
                         captureBtn.disabled = true;
                         try {
                             if (getCurrentActiveThemeName() !== themeName) {
-                                await ensureNativeThemeFresh(themeName);
-                                originalSelect.value = themeName;
-                                originalSelect.dispatchEvent(new Event('change'));
+                                if (!await switchTheme(themeName)) return;
                                 await new Promise(r => setTimeout(r, 1100));
                             }
                             const hasRealChatMes = Boolean(pickTargetMessagesForCapture({ preferViewport: true }).primaryMes);
@@ -6548,21 +6753,29 @@ html[data-tm-chat-font-lock="1"] body #chat .mes .mes_text span:not([class*="fa-
                     popupContent.className = 'tm-preview-settings-dialog';
                     popupContent.innerHTML = `
                         <div class="day-night-profile-heading">
-                            <h4>⚙️ 预览图与自动抓拍设置 · v1.0.1</h4>
+                            <h4><i class="fa-solid fa-gear" aria-hidden="true"></i> 美化设置</h4>
                             <label class="day-night-auto-toggle" title="切换到没有预览图的主题时，自动生成约 10KB 的本地缩略图">
                                 <span>自动抓拍</span>
                                 <input type="checkbox" id="tm-auto-capture-checkbox" aria-label="开启使用后自动抓拍预览图">
                                 <span class="day-night-toggle-track" aria-hidden="true"></span>
                             </label>
                         </div>
+                        <div class="tm-preview-btn-row">
+                            <button type="button" class="menu_button" id="batch-import-btn"><i class="fa-solid fa-folder-open" aria-hidden="true"></i> 批量导入主题</button>
+                            <button type="button" class="menu_button" id="tm-import-settings-btn"><i class="fa-solid fa-file-import" aria-hidden="true"></i> 导入配置</button>
+                            <button type="button" class="menu_button" id="tm-export-settings-btn"><i class="fa-solid fa-file-export" aria-hidden="true"></i> 导出配置</button>
+                        </div>
                         <div class="tm-preview-stats-box" id="tm-preview-stats-box">正在统计本地预览图缓存...</div>
                         <div class="tm-preview-btn-row">
-                            <button type="button" class="menu_button" id="tm-sync-palettes-btn" title="手动刷新所有未抓拍旧主题的离线真实配色摘要">🎨 同步旧主题配色</button>
-                            <button type="button" class="menu_button day-night-delete-profile" id="tm-clear-previews-btn">🧹 清空所有预览图</button>
+                            <button type="button" class="menu_button" id="tm-sync-palettes-btn" title="手动刷新所有未抓拍旧主题的离线真实配色摘要"><i class="fa-solid fa-palette" aria-hidden="true"></i> 同步旧主题配色</button>
+                            <button type="button" class="menu_button day-night-delete-profile" id="tm-clear-previews-btn"><i class="fa-solid fa-broom" aria-hidden="true"></i> 清空所有预览图</button>
                         </div>
-                        <p class="tm-preview-hint">说明：面板外面的「📤 导出配置 / 📥 导入配置」已合并包含全部预览缩略图与绑定设置，清理浏览器网站数据前只需点一次导出配置即可一键全备份。</p>
+                        <p class="tm-preview-hint">配置备份包含收藏、绑定、使用次数、导入记录和预览图，不包含主题文件。</p>
                     `;
 
+                    popupContent.querySelector('#batch-import-btn').onclick = () => fileInput.click();
+                    popupContent.querySelector('#tm-export-settings-btn').onclick = exportSettings;
+                    popupContent.querySelector('#tm-import-settings-btn').onclick = () => settingsFileInput.click();
                     const autoCheckbox = popupContent.querySelector('#tm-auto-capture-checkbox');
                     const statsBox = popupContent.querySelector('#tm-preview-stats-box');
                     const syncPalettesBtn = popupContent.querySelector('#tm-sync-palettes-btn');
@@ -6639,13 +6852,7 @@ html[data-tm-chat-font-lock="1"] body #chat .mes .mes_text span:not([class*="fa-
                                 continue;
                             }
                             if (newName !== oldName) {
-                                const newThemeObject = { ...themeObject, name: newName };
-                                await saveTheme(newThemeObject);
-                                await deleteTheme(oldName);
-                                manualUpdateOriginalSelect('rename', oldName, newName);
-                                syncNativeThemeCache(oldName, newThemeObject);
-                                reapplyIfActiveThemeChanged(oldName, newName);
-                                await migrateThemeIdentity(oldName, newName);
+                                if (!await commitRename(oldName, newName, themeObject)) continue;
                             }
                             successCount++;
                         } catch (error) {
@@ -6676,14 +6883,16 @@ html[data-tm-chat-font-lock="1"] body #chat .mes .mes_text span:not([class*="fa-
                     showLoader();
                     for (const themeName of selectedForBatch) {
                         const isCurrentlyActive = originalSelect.value === themeName;
-                        await deleteTheme(themeName);
+                        if (entryFor(themeName)?.builtin) continue;
+                        try { await deleteTheme(themeName); }
+                        catch (error) { toastr.error('删除失败：' + error.message); continue; }
                         manualUpdateOriginalSelect('delete', themeName);
                         syncNativeThemeCache(themeName, null);
                         await deleteThemePreviewImage(themeName);
                         if (themeBackgroundBindings[themeName]) {
                             delete themeBackgroundBindings[themeName];
                         }
-                        if (isCurrentlyActive) {
+                        if (!isLuker && isCurrentlyActive) {
                             const azureOption = findSelectOptionByValue(originalSelect, 'Azure');
                             const fallbackName = azureOption ? 'Azure' : (originalSelect.options[0]?.value || '');
                             await ensureNativeThemeFresh(fallbackName);
@@ -6695,7 +6904,7 @@ html[data-tm-chat-font-lock="1"] body #chat .mes .mes_text span:not([class*="fa-
 
                     selectedForBatch.clear();
                     hideLoader();
-                    toastr.success('批量删除完成！');
+                    toastr.info('批量删除操作结束');
 
                     await buildThemeUI();
                 }
@@ -6738,13 +6947,7 @@ html[data-tm-chat-font-lock="1"] body #chat .mes .mes_text span:not([class*="fa-
                                     errorCount++;
                                     continue;
                                 }
-                                const newThemeObject = { ...themeObject, name: newName };
-                                await saveTheme(newThemeObject);
-                                await deleteTheme(oldName);
-                                manualUpdateOriginalSelect('rename', oldName, newName);
-                                syncNativeThemeCache(oldName, newThemeObject);
-                                reapplyIfActiveThemeChanged(oldName, newName);
-                                await migrateThemeIdentity(oldName, newName);
+                                if (!await commitRename(oldName, newName, themeObject)) continue;
                                 activeNamesSet.delete(oldName);
                                 activeNamesSet.add(newName);
                                 successCount++;
@@ -6754,7 +6957,7 @@ html[data-tm-chat-font-lock="1"] body #chat .mes .mes_text span:not([class*="fa-
                             errorCount++;
                         }
                     }
-                    selectedFoldersForBatch.forEach(folderName => migrateFolderIdentity(folderName, null));
+                    if (!errorCount) selectedFoldersForBatch.forEach(folderName => migrateFolderIdentity(folderName, null));
 
                     hideLoader();
                     selectedFoldersForBatch.clear();
@@ -6773,6 +6976,7 @@ html[data-tm-chat-font-lock="1"] body #chat .mes .mes_text span:not([class*="fa-
                 // ---------- 导入/导出插件配置 ----------
 
                 const settingsKeysToSync = [
+                    STATS_KEY, SORT_KEY, TOOLS_KEY,
                     FAVORITES_KEY,
                     COLLAPSE_KEY,
                     CATEGORY_ORDER_KEY,
@@ -6797,11 +7001,19 @@ html[data-tm-chat-font-lock="1"] body #chat .mes .mes_text span:not([class*="fa-
                     CHAT_FONT_THEME_OFFSETS_KEY,
                 ];
 
+                // Luker 的加载层共用一个弹窗，连续导出、导入时需等上次关闭完成。
+                let settingsLoaderClosing;
+
                 async function exportSettings() {
+                    await settingsLoaderClosing;
                     if (typeof showLoader === 'function') showLoader();
                     try {
                         const settingsToExport = {};
                         settingsKeysToSync.forEach(key => {
+                            if (key === STATS_KEY) {
+                                settingsToExport[key] = JSON.stringify(usage);
+                                return;
+                            }
                             const lsVal = localStorage.getItem(key);
                             if (lsVal !== null) {
                                 settingsToExport[key] = lsVal;
@@ -6868,7 +7080,7 @@ html[data-tm-chat-font-lock="1"] body #chat .mes .mes_text span:not([class*="fa-
                         console.error('[Theme Manager] 导出配置失败:', err);
                         toastr.error(`导出配置失败：${err.message}`);
                     } finally {
-                        if (typeof hideLoader === 'function') hideLoader();
+                        if (typeof hideLoader === 'function') settingsLoaderClosing = hideLoader();
                     }
                 }
 
@@ -6887,6 +7099,7 @@ html[data-tm-chat-font-lock="1"] body #chat .mes .mes_text span:not([class*="fa-
                         return;
                     }
 
+                    await settingsLoaderClosing;
                     if (typeof showLoader === 'function') showLoader();
                     let importedPreviewCount = 0;
                     try {
@@ -6947,6 +7160,9 @@ html[data-tm-chat-font-lock="1"] body #chat .mes .mes_text span:not([class*="fa-
                         }
 
                         // 立即用导入的数据刷新内存状态并重绘界面，无需刷新页面即可生效
+                        usage = loadJSON(STATS_KEY, {});
+                        sortMode = sortSelect.value = loadJSON(SORT_KEY, 'default');
+                        setToolsCollapsed(loadJSON(TOOLS_KEY, false));
                         favorites = loadJSON(FAVORITES_KEY, []);
                         themeBackgroundBindings = loadJSON(THEME_BACKGROUND_BINDINGS_KEY, {});
                         randomCategory = loadJSON(RANDOM_CATEGORY_KEY, '');
@@ -6985,13 +7201,11 @@ html[data-tm-chat-font-lock="1"] body #chat .mes .mes_text span:not([class*="fa-
                         console.error('导入配置失败:', error);
                         toastr.error(`导入失败，文件可能已损坏或格式不正确。错误: ${error.message}`);
                     } finally {
-                        if (typeof hideLoader === 'function') hideLoader();
+                        if (typeof hideLoader === 'function') settingsLoaderClosing = hideLoader();
                         event.target.value = ''; // 确保总是重置文件输入
                     }
                 }
 
-                managerPanel.querySelector('#tm-export-settings-btn').addEventListener('click', exportSettings);
-                managerPanel.querySelector('#tm-import-settings-btn').addEventListener('click', () => settingsFileInput.click());
                 settingsFileInput.addEventListener('change', importSettings);
 
                 // ---------- 功能结束 ----------
@@ -7081,20 +7295,17 @@ html[data-tm-chat-font-lock="1"] body #chat .mes .mes_text span:not([class*="fa-
                     if (modeBtn) {
                         const nextGroupMode = modeBtn.dataset.groupMode === 'color' ? 'color' : 'custom';
                         if (themeGroupMode === nextGroupMode) return;
-                        themeGroupMode = nextGroupMode;
-                        if (themeGroupMode === 'color' && isReorderMode) {
-                            isReorderMode = false;
-                            managerPanel.classList.remove('reorder-mode');
-                            reorderModeBtn.classList.remove('selected');
-                            reorderModeBtn.textContent = '🔄 调整顺序';
+                        if (nextGroupMode !== 'color') {
+                            colorScanRunId++;
+                            isScanningThemeColors = false;
+                            colorScanStatusEl.hidden = true;
                         }
+                        contentWrapper.scrollTop = 0;
+                        themeGroupMode = nextGroupMode;
                         galleryPage = 1;
                         saveJSON(THEME_GROUP_MODE_KEY, themeGroupMode);
                         updateThemeViewControls();
                         await buildThemeUI();
-                        if (themeGroupMode === 'color') {
-                            ensureAllThemeColorsClassified({ force: false });
-                        }
                         return;
                     }
                     const granBtn = event.target.closest('.tm-gran-btn');
@@ -7114,9 +7325,8 @@ html[data-tm-chat-font-lock="1"] body #chat .mes .mes_text span:not([class*="fa-
 
                 recalcColorsBtn?.addEventListener('click', async (event) => {
                     event.stopPropagation();
-                    toastr.info('正在重新识别全部「主题 + 绑定背景图」的整体色系...');
+                    toastr.info('正在重新识别界面背景和边框配色…');
                     await ensureAllThemeColorsClassified({ force: true });
-                    toastr.success('全部主题整体色系已更新完成！');
                 });
 
                 currentLocateBtn.addEventListener('click', async () => {
@@ -7150,6 +7360,7 @@ html[data-tm-chat-font-lock="1"] body #chat .mes .mes_text span:not([class*="fa-
                             if (list && list.style.display === 'none') {
                                 list.style.display = 'block';
                                 const collapsedFolders = loadJSON(COLLAPSED_FOLDERS_KEY, []).filter(n => n !== tag);
+                                refreshFoldButton();
                                 saveJSON(COLLAPSED_FOLDERS_KEY, collapsedFolders);
                             }
                             categoryDiv.scrollIntoView({ behavior: 'smooth', block: 'start' });
@@ -7161,9 +7372,15 @@ html[data-tm-chat-font-lock="1"] body #chat .mes .mes_text span:not([class*="fa-
 
                 header.addEventListener('click', (e) => {
                     if (e.target.closest('#native-buttons-container')) return;
-                    setCollapsed(content.style.maxHeight !== '0px', true);
+                    setCollapsed(!content.hidden);
                 });
 
+                header.addEventListener('keydown', e => {
+                    if (e.target === header && (e.key === 'Enter' || e.key === ' ')) {
+                        e.preventDefault();
+                        header.click();
+                    }
+                });
                 searchBox.addEventListener('input', (e) => {
                     const searchTerm = e.target.value.toLowerCase();
 
@@ -7174,31 +7391,11 @@ html[data-tm-chat-font-lock="1"] body #chat .mes .mes_text span:not([class*="fa-
                         return;
                     }
 
-                    const categories = managerPanel.querySelectorAll('.theme-category');
-                    
-                    if (searchTerm) {
-                        categories.forEach(category => {
-                            const list = category.querySelector('.theme-list');
-                            if (list) list.style.display = 'none';
-                        });
-                    }
-
-                    managerPanel.querySelectorAll('.theme-item').forEach(item => {
-                        const isVisible = item.querySelector('.theme-item-name').textContent.toLowerCase().includes(searchTerm);
-                        item.style.display = isVisible ? 'flex' : 'none';
-
-                        if (isVisible && searchTerm) {
-                            const parentCategory = item.closest('.theme-category');
-                            if (parentCategory) {
-                                const list = parentCategory.querySelector('.theme-list');
-                                if (list) list.style.display = 'block';
-                            }
-                        }
-                    });
-
-                    if (!searchTerm) {
+                    clearTimeout(gallerySearchTimer);
+                    gallerySearchTimer = setTimeout(() => {
+                        contentWrapper.scrollTop = 0;
                         buildThemeUI();
-                    }
+                    }, 100);
                 });
 
                 const clearRandomClickTimer = () => {
@@ -7279,26 +7476,15 @@ html[data-tm-chat-font-lock="1"] body #chat .mes .mes_text span:not([class*="fa-
                 galleryToggleBtn.addEventListener('click', () => setThemeViewMode(themeViewMode === 'gallery' ? 'folders' : 'gallery'));
                 updateThemeViewControls();
                 
-                reorderModeBtn.addEventListener('click', () => {
-                    armUiActionCooldown(380);
-                    isReorderMode = !isReorderMode;
-                    managerPanel.classList.toggle('reorder-mode', isReorderMode);
-                    reorderModeBtn.classList.toggle('selected', isReorderMode);
-                    reorderModeBtn.textContent = isReorderMode ? '完成排序' : '🔄 调整顺序';
-                    contentWrapper.querySelectorAll('.theme-category-title').forEach(titleEl => {
-                        titleEl.draggable = Boolean(isReorderMode && titleEl.dataset.editableFolder === '1');
-                    });
-                    if (isReorderMode && isBatchEditMode) batchEditBtn.click();
-                });
 
                 batchEditBtn.addEventListener('click', () => {
                     isBatchEditMode = !isBatchEditMode;
                     managerPanel.classList.toggle('batch-edit-mode', isBatchEditMode);
                     batchActionsBar.style.display = isBatchEditMode ? 'flex' : 'none';
                     batchEditBtn.classList.toggle('selected', isBatchEditMode);
-                    batchEditBtn.textContent = isBatchEditMode ? '退出批量编辑' : '🔧 批量编辑';
-                    
-                    if (isBatchEditMode && isReorderMode) reorderModeBtn.click();
+                    batchEditBtn.title = isBatchEditMode ? '退出批量编辑' : '批量编辑';
+                    batchEditBtn.setAttribute('aria-label', batchEditBtn.title);
+                    batchEditBtn.setAttribute('aria-pressed', String(isBatchEditMode));
 
                     if (!isBatchEditMode) {
                         selectedForBatch.clear();
@@ -7309,17 +7495,17 @@ html[data-tm-chat-font-lock="1"] body #chat .mes .mes_text span:not([class*="fa-
                     }
                 });
                 
-                expandAllBtn.addEventListener('click', () => {
-                    saveJSON(COLLAPSED_FOLDERS_KEY, []);
-                    buildThemeUI();
-                });
-
-                collapseAllBtn.addEventListener('click', () => {
-                    const allFolderNames = Array.from(contentWrapper.querySelectorAll('.theme-category'))
-                        .map(div => div.dataset.categoryName)
-                        .filter(name => name);
-                    saveJSON(COLLAPSED_FOLDERS_KEY, allFolderNames);
-                    buildThemeUI();
+                foldBtn.addEventListener('click', () => {
+                    const close = foldBtn.getAttribute('aria-expanded') === 'true';
+                    const folders = new Set(loadJSON(COLLAPSED_FOLDERS_KEY, []));
+                    for (const list of contentWrapper.querySelectorAll('.theme-list')) {
+                        const key = list.parentElement.dataset.categoryName;
+                        list.style.display = close ? 'none' : 'block';
+                        if (close) folders.add(key);
+                        else folders.delete(key);
+                    }
+                    saveJSON(COLLAPSED_FOLDERS_KEY, [...folders]);
+                    refreshFoldButton();
                 });
 
                 fileInput.addEventListener('change', async (event) => {
@@ -7328,7 +7514,7 @@ html[data-tm-chat-font-lock="1"] body #chat .mes .mes_text span:not([class*="fa-
 
                     let successCount = 0;
                     let errorCount = 0;
-                    const BATCH_SAVE_CONCURRENCY = 4;
+                    const BATCH_SAVE_CONCURRENCY = isLuker ? 1 : 4;
 
                     for (let i = 0; i < files.length; i += BATCH_SAVE_CONCURRENCY) {
                         const chunk = files.slice(i, i + BATCH_SAVE_CONCURRENCY);
@@ -7336,14 +7522,15 @@ html[data-tm-chat-font-lock="1"] body #chat .mes .mes_text span:not([class*="fa-
                             try {
                                 const fileContent = await file.text();
                                 const themeObject = JSON.parse(fileContent);
-
-                                if (themeObject && themeObject.name && typeof themeObject.main_text_color !== 'undefined') {
+                                if (typeof themeObject?.name === 'string') themeObject.name = themeObject.name.trim();
+                                if (themeObject && themeObject.name && ['main_text_color', 'custom_css', 'blur_tint_color', 'border_color'].some(k => typeof themeObject[k] === 'string')) {
+                                    await saveTheme(themeObject);
+                                    usage[themeObject.name] = { ...usage[themeObject.name], imported: Date.now() };
                                     const importedSummary = summarizeThemeColorsOnly(themeObject);
                                     if (importedSummary) {
                                         persistedPaletteSummaries[themeObject.name] = importedSummary;
                                         queueSavePaletteSummaries();
                                     }
-                                    await saveTheme(themeObject);
                                     manualUpdateOriginalSelect('add', null, themeObject.name);
                                     syncNativeThemeCache(null, themeObject);
                                     if (ephemeralServerThemesMap.size > 0) {
@@ -7362,15 +7549,13 @@ html[data-tm-chat-font-lock="1"] body #chat .mes .mes_text span:not([class*="fa-
                         }));
                     }
 
+                    saveJSON(STATS_KEY, usage);
                     knownSelectThemeNames = new Set(Array.from(originalSelect.options).map(o => o.value).filter(Boolean));
                     await buildThemeUI();
                     toastr.success(`批量导入完成！成功 ${successCount} 个${errorCount > 0 ? `，失败 ${errorCount} 个` : ''}（无需刷新网页，直接点击即可使用）！`);
                     event.target.value = '';
                 });
 
-                batchImportBtn.addEventListener('click', () => {
-                    fileInput.click();
-                });
                 
                 document.querySelector('#batch-add-tag-btn').addEventListener('click', async () => {
                     if (selectedForBatch.size === 0) { toastr.info('请先选择至少一个主题。'); return; }
@@ -7481,13 +7666,7 @@ html[data-tm-chat-font-lock="1"] body #chat .mes .mes_text span:not([class*="fa-
                                             toastr.error(`主题 "${oldName}" 完整数据获取失败，已跳过以避免数据丢失。`);
                                             continue;
                                         }
-                                        const newThemeObject = { ...themeObject, name: newName };
-                                        await saveTheme(newThemeObject);
-                                        await deleteTheme(oldName);
-                                        manualUpdateOriginalSelect('rename', oldName, newName);
-                                        syncNativeThemeCache(oldName, newThemeObject);
-                                        reapplyIfActiveThemeChanged(oldName, newName);
-                                        await migrateThemeIdentity(oldName, newName);
+                                        if (!await commitRename(oldName, newName, themeObject)) continue;
                                         activeNamesSet.delete(oldName);
                                         activeNamesSet.add(newName);
                                     }
@@ -7500,27 +7679,6 @@ html[data-tm-chat-font-lock="1"] body #chat .mes .mes_text span:not([class*="fa-
                             return;
                         }
                         
-                        if (button && button.classList.contains('move-folder-up-btn')) {
-                            event.stopPropagation();
-                            const currentCategory = categoryTitle.parentElement;
-                            const prevCategory = currentCategory.previousElementSibling;
-                            if (prevCategory && prevCategory.dataset.categoryName !== '⭐ 收藏夹') {
-                                contentWrapper.insertBefore(currentCategory, prevCategory);
-                                saveCategoryOrder();
-                            }
-                            return;
-                        }
-                        
-                        if (button && button.classList.contains('move-folder-down-btn')) {
-                            event.stopPropagation();
-                            const currentCategory = categoryTitle.parentElement;
-                            const nextCategory = currentCategory.nextElementSibling;
-                            if (nextCategory && nextCategory.dataset.categoryName !== '未分类') {
-                                contentWrapper.insertBefore(nextCategory, currentCategory);
-                                saveCategoryOrder();
-                            }
-                            return;
-                        }
 
                         if (button && button.classList.contains('dissolve-folder-btn')) {
                             event.stopPropagation();
@@ -7546,13 +7704,7 @@ html[data-tm-chat-font-lock="1"] body #chat .mes .mes_text span:not([class*="fa-
                                     toastr.error(`主题 "${oldName}" 完整数据获取失败，已跳过以避免数据丢失。`);
                                     continue;
                                 }
-                                const newThemeObject = { ...themeObject, name: newName };
-                                await saveTheme(newThemeObject);
-                                await deleteTheme(oldName);
-                                manualUpdateOriginalSelect('rename', oldName, newName);
-                                syncNativeThemeCache(oldName, newThemeObject);
-                                reapplyIfActiveThemeChanged(oldName, newName);
-                                await migrateThemeIdentity(oldName, newName);
+                                if (!await commitRename(oldName, newName, themeObject)) continue;
                                 activeNamesSet.delete(oldName);
                                 activeNamesSet.add(newName);
                             }
@@ -7561,7 +7713,6 @@ html[data-tm-chat-font-lock="1"] body #chat .mes .mes_text span:not([class*="fa-
                             toastr.success(`文件夹 "${categoryName}" 已解散（预览图与所有绑定已同步保留）！`);
                             await buildThemeUI();
                         } else {
-                            if (isReorderMode) return;
                             const list = categoryTitle.nextElementSibling;
                             if (list) {
                                 const isHidden = list.style.display === 'none';
@@ -7577,6 +7728,7 @@ html[data-tm-chat-font-lock="1"] body #chat .mes .mes_text span:not([class*="fa-
                                     collapsedFolders = collapsedFolders.filter(name => name !== categoryName);
                                 }
                                 saveJSON(COLLAPSED_FOLDERS_KEY, collapsedFolders);
+                                refreshFoldButton();
                             }
                         }
                         return;
@@ -7585,6 +7737,7 @@ html[data-tm-chat-font-lock="1"] body #chat .mes .mes_text span:not([class*="fa-
                     if (!themeItem) return;
                     const themeName = themeItem.dataset.value;
 
+                    if (themeItem.classList.contains('tm-builtin') && isBatchEditMode) return;
                     if (isBatchEditMode) {
                         if (Date.now() - lastPanelScrollAt < 220 || activeTouchGesture.moved || (Date.now() - lastEndedTouch.endedAt < 500 && lastEndedTouch.moved)) {
                             return;
@@ -7626,10 +7779,8 @@ html[data-tm-chat-font-lock="1"] body #chat .mes .mes_text span:not([class*="fa-
                             event.stopPropagation();
                             if (favorites.includes(themeName)) {
                                 favorites = favorites.filter(f => f !== themeName);
-                                button.textContent = '☆';
                             } else {
                                 favorites.push(themeName);
-                                button.textContent = '★';
                             }
                             saveJSON(FAVORITES_KEY, favorites);
                             await buildThemeUI();
@@ -7651,15 +7802,11 @@ html[data-tm-chat-font-lock="1"] body #chat .mes .mes_text span:not([class*="fa-
                                     toastr.warning(`已存在同名主题 "${newName}"，请换一个名称！`);
                                     return;
                                 }
-                                markRecentlyDeleted(recentlyDeletedThemes, oldName);
-                                manualUpdateOriginalSelect('rename', oldName, newName);
-                                renameSessionLiveThemeKey(oldName, newName);
-                                reapplyIfActiveThemeChanged(oldName, newName);
-                                await migrateThemeIdentity(oldName, newName);
+                                if (!await commitRename(oldName, newName)) return;
                                 knownSelectThemeNames = new Set(Array.from(originalSelect.options).map(o => o.value).filter(Boolean));
                                 await buildThemeUI();
                                 toastr.success(`⚡ 已重命名为 "${newName}"（预览图与所有绑定已同步更新）`);
-                                enqueueBackgroundServerRenames([{ oldName, newName }]);
+                                if (!isLuker) enqueueBackgroundServerRenames([{ oldName, newName }]);
                             }
                         }
                         else if (button && button.classList.contains('delete-btn')) {
@@ -7667,7 +7814,8 @@ html[data-tm-chat-font-lock="1"] body #chat .mes .mes_text span:not([class*="fa-
                             armUiActionCooldown(420);
                             if (confirm(`确定要删除主题 "${themeItem.querySelector('.theme-item-name').textContent}" 吗？`)) {
                                 const isCurrentlyActive = originalSelect.value === themeName;
-                                await deleteTheme(themeName);
+                                try { await deleteTheme(themeName); }
+                                catch (error) { toastr.error('删除失败：' + error.message); return; }
                                 manualUpdateOriginalSelect('delete', themeName);
                                 syncNativeThemeCache(themeName, null);
                                 await deleteThemePreviewImage(themeName);
@@ -7677,7 +7825,7 @@ html[data-tm-chat-font-lock="1"] body #chat .mes .mes_text span:not([class*="fa-
                                     saveJSON(THEME_BACKGROUND_BINDINGS_KEY, themeBackgroundBindings);
                                 }
 
-                                if (isCurrentlyActive) {
+                                if (!isLuker && isCurrentlyActive) {
                                     const azureOption = findSelectOptionByValue(originalSelect, 'Azure');
                                     const fallbackName = azureOption ? 'Azure' : (originalSelect.options[0]?.value || '');
                                     await ensureNativeThemeFresh(fallbackName);
@@ -7691,57 +7839,59 @@ html[data-tm-chat-font-lock="1"] body #chat .mes .mes_text span:not([class*="fa-
                             if (button || shouldBlockThemeSwitchOnClick(themeItem, target)) {
                                 return;
                             }
-                            await ensureNativeThemeFresh(themeName);
-                            originalSelect.value = themeName;
-                            originalSelect.dispatchEvent(new Event('change'));
+                            if (!await switchTheme(themeName)) return;
                         }
                     }
                 });
 
-                let lastHandledThemeChange = { name: '', at: 0 };
                 function onActiveThemeChanged() {
                     const activeNow = getCurrentActiveThemeName();
-                    if (activeNow && sessionLiveThemes.has(activeNow) && typeof window.baibaokuHydrateTheme !== 'function') {
+                    if (!activeNow || activeNow === lastActive) return;
+                    if (lastActive) {
+                        usage[activeNow] = { ...usage[activeNow], count: usageCount(activeNow) + 1 };
+                        saveJSON(STATS_KEY, usage);
+                        clearTimeout(resortTimer);
+                        if (sortMode === 'most' || sortMode === 'least') {
+                            resortTimer = setTimeout(() => {
+                                if (hasInitializedThemeList && !isBatchEditMode) buildThemeUI();
+                            }, 450);
+                        }
+                    }
+                    lastActive = activeNow;
+                    if (!isLuker && sessionLiveThemes.has(activeNow) && typeof window.baibaokuHydrateTheme !== 'function') {
                         applySessionLiveThemeToTavern(activeNow).catch(() => {});
                     }
                     recordCurrentSystemModeAsHandled();
-                    recordCurrentActiveThemePaletteFromMemory();
-                    if (opaquePanelsEnabled) {
-                        injectAndSyncOpaquePanelShield(true);
-                        setTimeout(() => { if (opaquePanelsEnabled) injectAndSyncOpaquePanelShield(true); }, 260);
-                        setTimeout(() => { if (opaquePanelsEnabled) injectAndSyncOpaquePanelShield(true); }, 900);
-                    }
-                    if (chatFontLockEnabled) {
-                        fontCompRatioCache.clear();
-                        syncChatBodyFontLock();
-                        setTimeout(() => { if (chatFontLockEnabled) { fontCompRatioCache.clear(); syncChatBodyFontLock(); } }, 320);
-                        setTimeout(() => { if (chatFontLockEnabled) { fontCompRatioCache.clear(); syncChatBodyFontLock(); } }, 1250);
-                    }
-                    updateActiveState();
-                    const newThemeName = getCurrentActiveThemeName();
-                    const now = Date.now();
-                    if (newThemeName && (lastHandledThemeChange.name !== newThemeName || now - lastHandledThemeChange.at > 120)) {
-                        lastHandledThemeChange = { name: newThemeName, at: now };
-                        const boundBg = themeBackgroundBindings[newThemeName];
-                        if (boundBg) {
-                            const bgElement = findBoundBackgroundElementWithAutoHeal(boundBg);
-                            if (bgElement) {
-                                bgElement.click();
-                            }
+                    clearTimeout(styleTimer);
+                    styleTimer = setTimeout(() => {
+                        if (activeNow !== getCurrentActiveThemeName()) return;
+                        recordCurrentActiveThemePaletteFromMemory();
+                        if (opaquePanelsEnabled) injectAndSyncOpaquePanelShield(true);
+                        if (chatFontLockEnabled) {
+                            fontCompRatioCache.clear();
+                            syncChatBodyFontLock();
                         }
-                        scheduleAutoCaptureForActiveTheme(newThemeName, 1800);
-                    }
+                    }, 160);
+                    updateActiveState();
+                    const boundBg = themeBackgroundBindings[activeNow];
+                    if (boundBg) findBoundBackgroundElementWithAutoHeal(boundBg)?.click();
+                    scheduleAutoCaptureForActiveTheme(activeNow, 1800);
                 }
 
-                originalSelect.addEventListener('change', onActiveThemeChanged);
-                if (typeof window.jQuery === 'function') {
+                if (isLuker && themeEventTypes?.THEME_UPDATED) {
+                    themeEvents.on(themeEventTypes.THEME_UPDATED, onActiveThemeChanged);
+                } else if (typeof window.jQuery === 'function') {
                     window.jQuery(originalSelect).on('change.themeManagerSync', onActiveThemeChanged);
+                } else {
+                    originalSelect.addEventListener('change', onActiveThemeChanged);
                 }
 
                 updateButton.addEventListener('click', () => {
                     resolvedThemePaletteCache.clear();
                     setTimeout(() => {
-                        if (themeViewMode === 'gallery') redrawThemeGallery();
+                        recordCurrentActiveThemePaletteFromMemory();
+                        if (themeGroupMode === 'color') ensureAllThemeColorsClassified();
+                        else if (themeViewMode === 'gallery') redrawThemeGallery();
                     }, 400);
                 });
 
@@ -7755,8 +7905,14 @@ html[data-tm-chat-font-lock="1"] body #chat .mes .mes_text span:not([class*="fa-
                         if (knownSelectThemeNames.size > 0 && currentNames.size > 0) {
                             const removed = [...knownSelectThemeNames].filter(n => !currentNames.has(n) && !recentlyDeletedThemes.has(n));
                             const added = [...currentNames].filter(n => !knownSelectThemeNames.has(n));
+                            if (!removed.length && !added.length) return;
                             if (removed.length === 1 && added.length === 1) {
                                 await migrateThemeIdentity(removed[0], added[0]);
+                            } else if (added.length) {
+                                for (const key of added) {
+                                    if (!entryFor(key)?.builtin && !usage[key]?.imported) usage[key] = { ...usage[key], imported: Date.now() };
+                                }
+                                saveJSON(STATS_KEY, usage);
                             }
                         }
                         knownSelectThemeNames = currentNames;
@@ -7906,9 +8062,7 @@ html[data-tm-chat-font-lock="1"] body #chat .mes .mes_text span:not([class*="fa-
                                 }
                                 if (themeSelect.value !== targetTheme) {
                                     console.log(`[Theme Manager] Applying bound theme via click: ${targetTheme}`);
-                                    await ensureNativeThemeFresh(targetTheme);
-                                    themeSelect.value = targetTheme;
-                                    themeSelect.dispatchEvent(new Event('change'));
+                                    if (!await switchTheme(targetTheme)) return;
                                     toastr.info(`已自动应用角色绑定的美化：<b>${escapeHtml(targetTheme)}</b>`, '', {timeOut: 2000, escapeHtml: false});
                                 }
                             }
@@ -7946,9 +8100,7 @@ html[data-tm-chat-font-lock="1"] body #chat .mes .mes_text span:not([class*="fa-
                                 }
                                 if (themeSelect.value !== targetTheme) {
                                     console.log(`[Theme Manager] 从欢迎页应用绑定的美化: ${targetTheme}`);
-                                    await ensureNativeThemeFresh(targetTheme);
-                                    themeSelect.value = targetTheme;
-                                    themeSelect.dispatchEvent(new Event('change'));
+                                    if (!await switchTheme(targetTheme)) return;
                                     toastr.info(`已自动应用角色绑定的美化：<b>${escapeHtml(targetTheme)}</b>`, '', {timeOut: 2000, escapeHtml: false});
                                 }
                             }
@@ -7967,7 +8119,8 @@ html[data-tm-chat-font-lock="1"] body #chat .mes .mes_text span:not([class*="fa-
                 // 【手机端零负载秒开】进入酒馆首页/自动加载长聊天时，顶栏「用户设置」抽屉处于关闭状态，
                 // 启动期绝不发起 settings/get、绝不打开 IndexedDB、绝不构建大列表 DOM，零内存峰值秒进聊天！
                 const isInitiallyCollapsed = loadCollapseFlag();
-                setCollapsed(isInitiallyCollapsed, false);
+                setCollapsed(isInitiallyCollapsed);
+                lastActive = getCurrentActiveThemeName();
                 knownSelectThemeNames = new Set(Array.from(originalSelect.options).map(o => o.value).filter(Boolean));
                 recordCurrentActiveThemePaletteFromMemory();
                 injectAndSyncOpaquePanelShield(opaquePanelsEnabled);
