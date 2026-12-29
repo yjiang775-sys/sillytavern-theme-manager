@@ -13,7 +13,7 @@
 #theme-manager-header h4 { margin: 0; border: none; padding: 0; color: var(--SmartThemeBodyColor); background: none !important; }
 #theme-manager-toggle-icon { transition: transform 0.3s ease; color: var(--SmartThemeBodyColor); }
 #theme-manager-toggle-icon.collapsed { transform: rotate(-90deg); }
-#theme-manager-content { transition: max-height 0.3s ease-in-out; overflow: hidden; }
+#theme-manager-content { overflow: hidden; }
 #UI-presets-block { gap: 0 !important; }
 .theme-manager-actions { display: flex; flex-wrap: wrap; }
 .theme-manager-actions input[type="search"] { flex-grow: 1; background-color: var(--SmartThemeBlurTintColor); border: 1px solid var(--SmartThemeBorderColor); color: var(--SmartThemeBodyColor); border-radius: 4px; min-width: 150px; max-height: 30px; margin: 5px 0 0 0; }
@@ -42,7 +42,6 @@
 .theme-item-buttons button:hover { opacity: 1; transform: scale(1.2); }
 .theme-item:hover .theme-item-buttons button { opacity: 1; }
 
-/* 已保存预览图的 📷 按钮：保留 emoji 原样，加彩色发光区分 */
 .theme-item-buttons button.preview-btn.has-preview,
 .theme-gallery-quick-actions button.preview-btn.has-preview,
 .tm-current-action-btn.has-preview {
@@ -64,15 +63,6 @@
 .theme-category-title.selected-for-batch .folder-select-checkbox { border-color: white; }
 .theme-category-title.selected-for-batch .folder-select-checkbox:checked { background-color: rgba(255, 255, 255, 0.3); }
 
-.folder-reorder-buttons { display: none; gap: 8px; }
-.move-folder-up-btn, .move-folder-down-btn { background: none; border: none; cursor: pointer; font-size: 16px; opacity: 0.7; transition: opacity 0.2s, transform 0.2s; padding: 2px; color: var(--SmartThemeBodyColor); }
-.move-folder-up-btn:hover, .move-folder-down-btn:hover { opacity: 1; transform: scale(1.2); }
-
-#theme-manager-panel.reorder-mode .folder-buttons,
-#theme-manager-panel.reorder-mode .folder-select-checkbox { display: none; }
-#theme-manager-panel.reorder-mode .folder-reorder-buttons { display: flex; }
-#theme-manager-panel.reorder-mode .theme-list { display: none !important; }
-#theme-manager-panel.reorder-mode .theme-category-title { cursor: ns-resize; }
 
 .link-bg-btn, .unbind-bg-btn { font-weight: 700; }
 .link-bg-btn { color: var(--SmartThemeBodyColor); }
@@ -249,7 +239,6 @@
 
 /* ======== START: 最终优化样式 ======== */
 
-/* --- 搜索单列、九项操作固定 3 × 3 网格 --- */
 .theme-manager-actions {
     display: flex;
     flex-direction: column;
@@ -1408,3 +1397,51 @@
     transition: font-size 0.12s ease;
 }
 
+/* Luker keeps its own theme selector and read-only controls below the manager. */
+.luker-us-theme-controls:has(> #theme-manager-panel) {
+    display: flex !important;
+    flex-direction: column !important;
+    align-items: stretch !important;
+    gap: 8px;
+    min-width: 0;
+}
+#theme-manager-panel { min-width: 0; flex: 0 0 auto !important; color: var(--SmartThemeBodyColor); }
+#theme-manager-header { min-height: 38px; padding-inline: 6px; }
+#theme-manager-panel [hidden],
+#theme-manager-panel.tm-tools-hidden .tm-current-theme-actions > :is(#tm-font-lock-btn, #tm-opaque-shield-btn, #tm-current-link-bg-btn, #tm-current-preview-btn),
+#theme-manager-panel .tm-builtin :is(.move-category-btn, .rename-btn, .delete-btn) { display: none !important; }
+#theme-manager-panel .theme-content {
+    max-height: 50vh;
+    max-height: 50dvh;
+    overflow-y: auto;
+    overflow-x: hidden;
+    overscroll-behavior: contain;
+    touch-action: pan-y;
+}
+#theme-manager-panel .tm-pending { list-style: none; pointer-events: none; }
+#theme-manager-panel .tm-current-theme-actions { display: flex; flex-wrap: wrap; gap: 5px; max-width: 100%; }
+#theme-manager-panel .tm-current-theme-bar { flex-wrap: wrap; }
+#theme-manager-panel .tm-current-theme-main { flex-basis: 140px; }
+#theme-manager-panel .tm-button-grid { grid-template-columns: repeat(4, minmax(30px, 1fr)) minmax(98px, 2fr); gap: 6px; }
+#theme-manager-panel.gallery-view-mode .tm-button-grid { grid-template-columns: repeat(3, 1fr) minmax(94px, 2fr); }
+#theme-manager-panel .theme-view-switch { display:flex; gap: 6px; }
+#theme-manager-panel .theme-view-switch > button { width: 38px !important; min-width: 38px !important; padding: 0 !important; }
+#theme-manager-panel .tm-button-grid > button, #theme-manager-panel #tm-sort { height: 36px; margin: 0; min-width: 0; }
+#theme-manager-panel #tm-sort { width: 100%; font-size: 13px; padding: 0 4px; }
+#theme-manager-panel button > i { pointer-events: none; color: inherit; }
+#theme-manager-panel .tm-usage { flex: none; opacity: .78; font-size: 12px; white-space: nowrap; margin-left: auto; }
+#theme-manager-panel .theme-item-name { min-width: 0; overflow-wrap: anywhere; }
+#theme-manager-panel .theme-list > .theme-item { flex-wrap: wrap; }
+#theme-manager-panel .theme-item-buttons { flex-wrap: wrap; max-width: 100%; margin-left: auto; }
+#theme-manager-panel .theme-item-buttons button { color: inherit; min-width: 30px; height: 32px; }
+#theme-manager-panel .favorite-btn[aria-pressed="true"] { color: var(--SmartThemeQuoteColor); }
+#theme-manager-panel .tm-button-grid button.selected, #theme-manager-panel .theme-view-switch .selected { outline: 2px solid currentColor; outline-offset: -2px; }
+#theme-manager-panel #batch-actions-bar { flex-wrap:wrap; gap: 6px; }
+#theme-manager-panel #batch-actions-bar > button { min-width: 36px; min-height: 34px; }
+#theme-manager-panel .tm-button-grid > button { width: 100% !important; max-width: none !important; }
+#theme-manager-panel .tm-button-grid #tm-sort { box-sizing: border-box; text-overflow: clip; }
+#theme-manager-panel .tm-group-tab { display: inline-flex; gap: 5px; align-items: center; justify-content: center; }
+#theme-manager-panel .tm-current-theme-actions { justify-content: flex-end; }
+#theme-manager-panel .theme-category-title > span { min-width: 0; overflow-wrap: anywhere; }
+#theme-manager-panel.batch-edit-mode .theme-item-buttons { display: none !important; }
+#theme-manager-panel .theme-list .theme-item { content-visibility: auto; contain-intrinsic-size: auto 60px; }
