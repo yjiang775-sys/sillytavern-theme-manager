@@ -6267,6 +6267,11 @@ html[data-tm-chat-font-lock="1"] body #chat .mes .mes_text span:not([class*="fa-
                                 `;
                             }
                             title.innerHTML = titleHTML;
+                            const folderCheckbox = title.querySelector('.folder-select-checkbox');
+                            if (folderCheckbox) {
+                                folderCheckbox.checked = selectedFoldersForBatch.has(category);
+                                title.classList.toggle('selected-for-batch', folderCheckbox.checked);
+                            }
 
                             const list = document.createElement('ul');
                             list.className = 'theme-list';
