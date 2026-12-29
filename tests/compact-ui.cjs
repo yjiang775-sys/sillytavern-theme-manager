@@ -11,7 +11,7 @@ const output = fs.mkdtempSync(path.join(os.tmpdir(), 'theme-manager-v03-'));
 const prefix = 'TM-P3-' + Date.now();
 const fixtures = Array.from({ length: 492 }, (_, i) => ({
     folder: prefix + '-组' + String(Math.floor(i / 12) + 1).padStart(2, '0'),
-    name: '[' + prefix + '-组' + String(Math.floor(i / 12) + 1).padStart(2, '0') + ']' + prefix + '-' + String(i + 1).padStart(3, '0'),
+    name: prefix + '-' + String(i + 1).padStart(3, '0'),
 }));
 
 (async () => {
@@ -82,6 +82,7 @@ const fixtures = Array.from({ length: 492 }, (_, i) => ({
             const ctx = SillyTavern.getContext();
             const store = ctx.extensionSettings['theme-manager'];
             const preferences = {
+                themeManager_themeFolders: Object.fromEntries(fixtures.map(({ name, folder }) => [name, [folder]])),
                 themeManager_viewMode: 'folders', themeManager_listLayout: 'flat', themeManager_groupMode: 'custom',
                 themeManager_galleryFilter: '__all__', themeManager_galleryPageSize: 8, themeManager_sort: 'default',
                 themeManager_collapsed: true, themeManager_favoritesOnly: false, themeManager_autoCapturePreview: false,
@@ -222,7 +223,11 @@ const fixtures = Array.from({ length: 492 }, (_, i) => ({
         const download = page.waitForEvent('download');
         await page.locator('#tm-export-settings-btn').click();
         const backup = JSON.parse(fs.readFileSync(await (await download).path(), 'utf8'));
-        for (const key of ['themeManager_wandEntry', 'themeManager_listLayout', 'themeManager_favoritesOnly']) assert(Object.hasOwn(backup, key), '备份包含 ' + key);
+        for (const key of ['themeManager_wandEntry', 'themeManager_listLayout', 'themeManager_favoritesOnly', 'themeManager_themeFolders']) assert(Object.hasOwn(backup, key), '备份包含 ' + key);
+        const savedFolders = JSON.parse(backup.themeManager_themeFolders);
+        assert.deepEqual(savedFolders[fixtures[0].name], [fixtures[0].folder]);
+        savedFolders[fixtures[0].name] = ['导入恢复的分组'];
+        backup.themeManager_themeFolders = JSON.stringify(savedFolders);
         backup.themeManager_wandEntry = 'false';
         const chooser = page.waitForEvent('filechooser');
         await page.locator('#tm-import-settings-btn').click();
@@ -230,6 +235,7 @@ const fixtures = Array.from({ length: 492 }, (_, i) => ({
         await (await chooser).setFiles({ name: 'qa-config.json', mimeType: 'application/json', buffer: Buffer.from(JSON.stringify(backup)) });
         await page.waitForFunction(() => SillyTavern.getContext().extensionSettings['theme-manager'].themeManager_wandEntry === false);
         assert.equal(await wand.count(), 0, '导入配置即时恢复开关');
+        assert.deepEqual(await page.evaluate(name => SillyTavern.getContext().extensionSettings['theme-manager'].themeManager_themeFolders[name], fixtures[0].name), ['导入恢复的分组']);
         await page.locator('#toast-container .toast-success').filter({ hasText: '导入成功' }).waitFor({ state: 'visible' });
         await page.evaluate(() => toastr.clear()); // 关闭导入成功提示，宿主收纳后的提示仍可能遮挡窗口顶部。
         await page.waitForFunction(() => !document.querySelector('#toast-container .toast'));

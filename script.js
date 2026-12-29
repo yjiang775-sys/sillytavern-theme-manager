@@ -7,7 +7,7 @@
         const saveAsButton = document.querySelector('#ui-preset-save-button');
 
         if (originalSelect && updateButton && saveAsButton && window.SillyTavern?.getContext && !document.querySelector('#theme-manager-panel')) {
-            console.log("美化批量管理器（懒人三改） v1.0.1 · Luker 0.3: 初始化...");
+            console.log("美化批量管理器（懒人三改） v1.0.1 · Luker 0.4: 初始化...");
             clearInterval(initInterval);
 
             try {
@@ -38,6 +38,8 @@
                 const CHAT_FONT_AUTO_COMP_KEY = 'themeManager_chatFontAutoComp';
                 const CHAT_FONT_LINE_HEIGHT_KEY = 'themeManager_chatFontLineHeight';
                 const CHAT_FONT_THEME_OFFSETS_KEY = 'themeManager_chatFontThemeOffsets';
+                const THEME_FOLDER_MAP_KEY = 'themeManager_themeFolders';
+                const LEGACY_THEME_NAMES_KEY = 'themeManager_legacyThemeNames';
                 const GALLERY_PAGE_SIZES = [4, 8, 12, 16, 24, 36];
 
                 // 数据存储改为服务器端 settings.json（extension_settings），localStorage 仅作迁移来源与本地镜像
@@ -84,6 +86,88 @@
                     saveSettingsDebounced();
                 }
 
+                function loadThemeFolderMap() {
+                    const value = loadJSON(THEME_FOLDER_MAP_KEY, {});
+                    const map = Object.create(null);
+                    if (value && typeof value === 'object' && !Array.isArray(value)) {
+                        for (const [name, folders] of Object.entries(value)) {
+                            if (Array.isArray(folders)) map[name] = cleanThemeFolders(folders);
+                        }
+                    }
+                    return map;
+                }
+
+                function cleanThemeFolders(folders) {
+                    return [...new Set(folders.map(sanitizeTagText).filter(folder => folder && folder !== '未分类' && folder !== '⭐ 收藏夹'))];
+                }
+
+                let themeFolderMap = loadThemeFolderMap();
+                let legacyThemeNames = loadLegacyThemeNames();
+
+                function loadLegacyThemeNames() {
+                    const value = loadJSON(LEGACY_THEME_NAMES_KEY, {});
+                    const names = Object.create(null);
+                    if (value && typeof value === 'object' && !Array.isArray(value)) {
+                        for (const [oldName, newName] of Object.entries(value)) if (oldName && typeof newName === 'string' && newName) names[oldName] = newName;
+                    }
+                    return names;
+                }
+
+                function getRealFoldersForTheme(name) {
+                    // 显式空数组表示已移出所有分组，不能再从旧文件名前缀恢复。
+                    if (Object.hasOwn(themeFolderMap, name)) return [...themeFolderMap[name]];
+                    return cleanThemeFolders([...String(name).matchAll(/\[(.*?)\]/g)].map(match => match[1]));
+                }
+
+                function setThemeFolders(name, folders) {
+                    themeFolderMap[name] = cleanThemeFolders(folders);
+                }
+
+                function saveThemeFolders() {
+                    saveJSON(THEME_FOLDER_MAP_KEY, themeFolderMap);
+                }
+
+                function makeCleanThemeName(name, occupied) {
+                    const base = stripThemeTagsBase(name) || '未命名美化';
+                    let candidate = base, suffix = 2;
+                    while (occupied.has(candidate) && candidate !== name) candidate = `${base}（${suffix++}）`;
+                    return candidate;
+                }
+
+                async function normalizeLegacyThemeNames() {
+                    const names = Array.from(originalSelect.options).map(option => option.value).filter(Boolean);
+                    const occupied = new Set(names);
+                    let failed = 0;
+                    for (const oldName of names) {
+                        if (!/\[[^\]]*\]/.test(oldName) || entryFor(oldName)?.builtin) continue;
+                        const folders = getRealFoldersForTheme(oldName);
+                        setThemeFolders(oldName, folders);
+                        const newName = makeCleanThemeName(oldName, occupied);
+                        try {
+                            const doc = isLuker ? undefined : await fetchFullThemeFromServer(oldName);
+                            if (!isLuker && (!doc || doc.__baibaokuLazyTheme)) { failed++; continue; }
+                            setThemeFolders(newName, folders);
+                            legacyThemeNames[oldName] = newName;
+                            saveJSON(LEGACY_THEME_NAMES_KEY, legacyThemeNames);
+                            saveThemeFolders();
+                            if (!await commitRename(oldName, newName, doc)) {
+                                if (findSelectOptionByValue(originalSelect, oldName)) { delete themeFolderMap[newName]; delete legacyThemeNames[oldName]; }
+                                failed++;
+                                continue;
+                            }
+                            occupied.delete(oldName);
+                            occupied.add(newName);
+                        } catch (error) {
+                            if (findSelectOptionByValue(originalSelect, oldName)) { delete themeFolderMap[newName]; delete legacyThemeNames[oldName]; }
+                            failed++;
+                            console.warn('[Theme Manager] 旧前缀迁移未完成，保留现有主题:', oldName, error);
+                        }
+                    }
+                    saveThemeFolders();
+                    saveJSON(LEGACY_THEME_NAMES_KEY, legacyThemeNames);
+                    if (failed) toastr.warning(`${failed} 套主题未能清理旧前缀，已保留原主题及分组，可刷新后重试。`);
+                }
+
                 let allParsedThemes = [];
                 let gallerySortedCategories = [];
                 const { themes: nativeThemes, eventSource: themeEvents, eventTypes: themeEventTypes } = SillyTavern.getContext();
@@ -96,6 +180,7 @@
                 let sortMode = loadJSON(SORT_KEY, 'default');
                 let lastActive = getCurrentActiveThemeName();
                 let styleTimer, resortTimer, switchSeq = 0, pendingKey = '';
+                const identityRenameTargets = new Set();
 
                 function entryFor(key) {
                     return isLuker ? nativeThemes.list().find(entry => entry.key === key) : null;
@@ -182,6 +267,10 @@
                     markRecentlyDeleted(recentlyDeletedThemes, themeName);
                     delete usage[themeName];
                     saveJSON(STATS_KEY, usage);
+                    delete themeFolderMap[themeName];
+                    saveThemeFolders();
+                    for (const [oldName, target] of Object.entries(legacyThemeNames)) if (target === themeName) delete legacyThemeNames[oldName];
+                    saveJSON(LEGACY_THEME_NAMES_KEY, legacyThemeNames);
                 }
 
                 async function saveTheme(themeObject) {
@@ -206,14 +295,18 @@
                         const entry = entryFor(oldName);
                         if (!entry || entry.builtin || entryFor(newName)) return false;
                         try {
+                            identityRenameTargets.add(newName);
                             const result = await nativeThemes.rename(entry.name, newName);
                             if (!result?.renamed) return false;
                             markRecentlyDeleted(recentlyDeletedThemes, oldName);
+                            knownSelectThemeNames = new Set(Array.from(originalSelect.options).map(option => option.value).filter(Boolean));
                             await migrateThemeIdentity(oldName, result.newName);
                             return true;
                         } catch (error) {
                             toastr.error('重命名失败：' + error.message);
                             return false;
+                        } finally {
+                            identityRenameTargets.delete(newName);
                         }
                     }
                     if (themeObject) {
@@ -3606,14 +3699,8 @@ html[data-tm-opaque-panels="1"] body .swal2-popup {
                 }
 
                 function getTagsFromThemeName(themeName) {
-                    const tags = [];
-                    const tagRegex = /\[(.*?)\]/g;
-                    let match;
-                    while ((match = tagRegex.exec(themeName)) !== null) {
-                        if (match[1].trim()) tags.push(match[1].trim());
-                    }
-                    if (tags.length === 0) tags.push('未分类');
-                    return tags;
+                    const folders = getRealFoldersForTheme(themeName);
+                    return folders.length ? folders : ['未分类'];
                 }
 
                 /** 返回主题文件夹，顺序与主题管理面板保持一致。 */
@@ -4255,6 +4342,12 @@ html[data-tm-opaque-panels="1"] body .swal2-popup {
                 // ===================== 核心修复：主题改名 / 文件夹改名 / 背景图改名 全量关联同步与自愈 =====================
                 async function migrateThemeIdentity(oldName, newName) {
                     if (!oldName || !newName || oldName === newName) return;
+                    setThemeFolders(newName, getRealFoldersForTheme(oldName));
+                    delete themeFolderMap[oldName];
+                    saveThemeFolders();
+                    if (selectedForBatch.delete(oldName)) selectedForBatch.add(newName);
+                    for (const [legacy, target] of Object.entries(legacyThemeNames)) if (target === oldName) legacyThemeNames[legacy] = newName;
+                    saveJSON(LEGACY_THEME_NAMES_KEY, legacyThemeNames);
 
                     // 1. 迁移 IndexedDB 预览图（含手动上传、粘贴与自动抓拍）
                     if (lastActive === oldName) lastActive = newName;
@@ -4341,6 +4434,7 @@ html[data-tm-opaque-panels="1"] body .swal2-popup {
                 function migrateFolderIdentity(oldFolderName, newFolderName) {
                     if (!oldFolderName) return;
                     const cleanNew = newFolderName ? sanitizeTagText(newFolderName) : '';
+                    if (selectedFoldersForBatch.delete(oldFolderName) && cleanNew) selectedFoldersForBatch.add(cleanNew);
 
                     // 1. 保持文件夹原排序位置不变（解散时移除）
                     let categoryOrder = loadJSON(CATEGORY_ORDER_KEY, []);
@@ -5488,65 +5582,32 @@ html[data-tm-opaque-panels="1"] body .swal2-popup {
                     return bgServerRenameChain;
                 }
 
-                async function moveThemesToTargetCategory(themeNames, targetFolderRaw) {
-                    const list = Array.isArray(themeNames) ? themeNames.filter(Boolean) : [];
-                    if (list.length === 0) return false;
+                function updateThemeFolders(names, transform) {
+                    let changed = 0;
+                    for (const name of new Set(names)) {
+                        if (!findSelectOptionByValue(originalSelect, name) || entryFor(name)?.builtin) continue;
+                        const before = getRealFoldersForTheme(name);
+                        const after = cleanThemeFolders(transform(before));
+                        if (JSON.stringify(before) === JSON.stringify(after)) continue;
+                        setThemeFolders(name, after);
+                        changed++;
+                    }
+                    saveThemeFolders();
+                    return changed;
+                }
 
-                    const isUncategorizedTarget = targetFolderRaw === '__uncategorized__';
-                    const cleanFolder = isUncategorizedTarget ? '' : sanitizeTagText(targetFolderRaw);
-                    if (!isUncategorizedTarget && !cleanFolder) {
+                async function moveThemesToTargetCategory(themeNames, targetFolderRaw) {
+                    const uncategorized = targetFolderRaw === '__uncategorized__';
+                    const folder = uncategorized ? '' : sanitizeTagText(targetFolderRaw);
+                    if (!uncategorized && !folder) {
                         toastr.warning('分类文件夹名称为空或包含非法字符。');
                         return false;
                     }
-
                     armUiActionCooldown(450);
-                    const activeNamesSet = new Set(Array.from(originalSelect.options).map(o => o.value).filter(Boolean));
-                    const renamePairs = [];
-                    let skippedCount = 0;
-
-                    for (const oldName of list) {
-                        const baseName = stripThemeTagsBase(oldName) || oldName;
-                        const newName = isUncategorizedTarget
-                            ? baseName
-                            : `[${cleanFolder}] ${baseName}`.replace(/\s{2,}/g, ' ').trim();
-                        if (!newName || newName === oldName) {
-                            skippedCount++;
-                            continue;
-                        }
-                        if (activeNamesSet.has(newName)) {
-                            toastr.warning(`已存在同名主题「${newName}」，已跳过以防覆盖。`);
-                            skippedCount++;
-                            continue;
-                        }
-                        activeNamesSet.delete(oldName);
-                        activeNamesSet.add(newName);
-                        renamePairs.push({ oldName, newName });
-                    }
-
-                    if (renamePairs.length === 0) {
-                        if (skippedCount > 0) {
-                            toastr.info('该主题已在目标分类中，无需重复移动。');
-                        }
-                        return false;
-                    }
-
-                    // 阶段 1：前端乐观瞬移（<50ms 立即更新下拉框、全部绑定关系与列表界面，无需干等 5 秒 API 全量读取！）
-                    let moved = 0;
-                    for (const { oldName, newName } of renamePairs) {
-                        if (await commitRename(oldName, newName)) moved++;
-                    }
-                    if (!moved) return false;
-                    knownSelectThemeNames = new Set(Array.from(originalSelect.options).map(o => o.value).filter(Boolean));
+                    const moved = updateThemeFolders(themeNames, () => folder ? [folder] : []);
+                    if (!moved) { toastr.info('所选主题已在目标分类中，或为内置只读主题。'); return false; }
                     await buildThemeUI();
-
-                    const destLabel = isUncategorizedTarget ? '未分类' : cleanFolder;
-                    toastr.success(renamePairs.length === 1
-                        ? `⚡ 已移至「${destLabel}」`
-                        : `⚡ 已将 ${moved} 个主题移至「${destLabel}」`);
-
-                    // 阶段 2：后台静默异步写盘（35秒内连续移多个主题共享同一份临时字典，瞬间落盘且不卡界面！）
-                    if (!isLuker) enqueueBackgroundServerRenames(renamePairs);
-                    armUiActionCooldown(380);
+                    toastr.success('已将 ' + moved + ' 套主题移至「' + (folder || '未分类') + '」');
                     return true;
                 }
 
@@ -6764,6 +6825,7 @@ html[data-tm-chat-font-lock="1"] body #chat .mes .mes_text span:not([class*="fa-
                     if (initThemeListPromise) return initThemeListPromise;
                     initThemeListPromise = (async () => {
                         await refreshPreviewImageKeysCache();
+                        await normalizeLegacyThemeNames();
                         await buildThemeUI();
                         hasInitializedThemeList = true;
                         // 抽屉打开后：1) 后台单次建立全部旧主题的 180B 真实配色缓存并立即释放内存；2) 若当前正在使用的主题尚无预览图且已在角色聊天内，自动静默抓拍
@@ -6864,7 +6926,7 @@ html[data-tm-chat-font-lock="1"] body #chat .mes .mes_text span:not([class*="fa-
                     popupContent.className = 'tm-preview-dialog';
 
                     const heading = document.createElement('h4');
-                    heading.textContent = `🖼️ 预览图 · ${displayName} (v1.0.1 · Luker 0.3)`;
+                    heading.textContent = `🖼️ 预览图 · ${displayName} (v1.0.1 · Luker 0.4)`;
                     const stage = document.createElement('div');
                     stage.className = 'tm-preview-stage';
                     const statusHint = document.createElement('p');
@@ -7222,61 +7284,14 @@ html[data-tm-chat-font-lock="1"] body #chat .mes .mes_text span:not([class*="fa-
 
                 async function performBatchDissolve() {
                     if (selectedFoldersForBatch.size === 0) { toastr.info('请先选择至少一个文件夹。'); return; }
-                    if (!confirm(`确定要解散选中的 ${selectedFoldersForBatch.size} 个文件夹吗？其中的所有主题将被移至“未分类”。`)) return;
-
-                    showLoader();
-                    let successCount = 0;
-                    let errorCount = 0;
-                    const themesToProcess = new Map();
-
-                    selectedFoldersForBatch.forEach(folderName => {
-                        allParsedThemes.forEach(theme => {
-                            if (theme.tags.includes(folderName)) {
-                                const baseName = themesToProcess.get(theme.value) ?? theme.value;
-                                const newName = removeTagFromThemeName(baseName, folderName);
-                                themesToProcess.set(theme.value, newName);
-                            }
-                        });
-                    });
-
-                    const currentThemesForOp = (typeof window.baibaokuHydrateTheme === 'function') ? [] : await getAllThemesFromAPI();
-                    const activeNamesSet = new Set(Array.from(originalSelect.options).map(o => o.value).filter(Boolean));
-                    for (const [oldName, newName] of themesToProcess.entries()) {
-                        try {
-                            if (newName === oldName) continue;
-                            if (activeNamesSet.has(newName)) {
-                                toastr.warning(`目标主题名 "${newName}" 已存在，已跳过 "${oldName}" 以防覆盖丢失。`);
-                                errorCount++;
-                                continue;
-                            }
-                            let themeObject = (typeof window.baibaokuHydrateTheme === 'function') ? (await fetchFullThemeFromServer(oldName)) : currentThemesForOp.find(t => t.name === oldName);
-                            if (themeObject) {
-                                themeObject = await resolveFullTheme(themeObject);
-                                if (themeObject.__baibaokuLazyTheme === true) {
-                                    console.error(`解散文件夹：无法取回主题 "${oldName}" 的完整数据，为避免覆盖丢失真实数据，已跳过。`);
-                                    toastr.error(`主题 "${oldName}" 完整数据获取失败，已跳过以避免数据丢失。`);
-                                    errorCount++;
-                                    continue;
-                                }
-                                if (!await commitRename(oldName, newName, themeObject)) continue;
-                                activeNamesSet.delete(oldName);
-                                activeNamesSet.add(newName);
-                                successCount++;
-                            }
-                        } catch(error) {
-                            console.error(`解散文件夹时处理主题 "${oldName}" 失败:`, error);
-                            errorCount++;
-                        }
-                    }
-                    if (!errorCount) selectedFoldersForBatch.forEach(folderName => migrateFolderIdentity(folderName, null));
-
-                    hideLoader();
+                    if (!confirm('确定要解散选中的 ' + selectedFoldersForBatch.size + ' 个文件夹吗？主题将移出这些分组，未归属其他分组的主题将变为“未分类”。')) return;
+                    const folders = new Set(selectedFoldersForBatch);
+                    const count = updateThemeFolders(allParsedThemes.map(theme => theme.value), tags => tags.filter(tag => !folders.has(tag)));
+                    folders.forEach(folder => migrateFolderIdentity(folder, null));
                     selectedFoldersForBatch.clear();
-                    toastr.success(`批量解散完成！成功处理 ${successCount} 个主题，失败 ${errorCount} 个。`);
-
-                    buildThemeUI();
+                    await buildThemeUI();
+                    toastr.success('批量解散完成！已更新 ' + count + ' 套主题的分组。');
                 }
-
 
                 // ===============================================
                 // =========== 事件监听器 (EVENT LISTENERS) ===========
@@ -7287,6 +7302,8 @@ html[data-tm-chat-font-lock="1"] body #chat .mes .mes_text span:not([class*="fa-
                 // ---------- 导入/导出插件配置 ----------
 
                 const settingsKeysToSync = [
+                    THEME_FOLDER_MAP_KEY,
+                    LEGACY_THEME_NAMES_KEY,
                     STATS_KEY, SORT_KEY, TOOLS_KEY, MOBILE_TOOLS_KEY, FAVORITES_ONLY_KEY, LIST_LAYOUT_KEY, WAND_ENTRY_KEY,
                     FAVORITES_KEY,
                     COLLAPSE_KEY,
@@ -7321,6 +7338,14 @@ html[data-tm-chat-font-lock="1"] body #chat .mes .mes_text span:not([class*="fa-
                     try {
                         const settingsToExport = {};
                         settingsKeysToSync.forEach(key => {
+                            if (key === LEGACY_THEME_NAMES_KEY) {
+                                settingsToExport[key] = JSON.stringify(legacyThemeNames);
+                                return;
+                            }
+                            if (key === THEME_FOLDER_MAP_KEY) {
+                                settingsToExport[key] = JSON.stringify(themeFolderMap);
+                                return;
+                            }
                             if (key === STATS_KEY) {
                                 settingsToExport[key] = JSON.stringify(usage);
                                 return;
@@ -7471,6 +7496,9 @@ html[data-tm-chat-font-lock="1"] body #chat .mes .mes_text span:not([class*="fa-
                         }
 
                         // 立即用导入的数据刷新内存状态并重绘界面，无需刷新页面即可生效
+                        themeFolderMap = loadThemeFolderMap();
+                        saveThemeFolders();
+                        legacyThemeNames = loadLegacyThemeNames();
                         usage = loadJSON(STATS_KEY, {});
                         sortMode = sortSelect.value = loadJSON(SORT_KEY, 'default');
                         favorites = loadJSON(FAVORITES_KEY, []);
@@ -7504,6 +7532,15 @@ html[data-tm-chat-font-lock="1"] body #chat .mes .mes_text span:not([class*="fa-
                         activeDayNightProfileId = loadJSON(ACTIVE_DAY_NIGHT_PROFILE_KEY, '');
                         updateDayNightProfileButton();
                         recordCurrentSystemModeAsHandled();
+                        for (const [oldName, newName] of Object.entries(legacyThemeNames)) {
+                            if (findSelectOptionByValue(originalSelect, oldName) || !findSelectOptionByValue(originalSelect, newName)) continue;
+                            if (Object.hasOwn(usage, oldName) || favorites.includes(oldName) || themesWithPreviewImage.has(oldName)
+                                || Object.hasOwn(themeBackgroundBindings, oldName) || Object.hasOwn(chatFontThemeOffsets, oldName)
+                                || Object.values(loadJSON(CHARACTER_THEME_BINDINGS_KEY, {})).includes(oldName)
+                                || dayNightProfiles.some(profile => profile.dayTheme === oldName || profile.nightTheme === oldName)) {
+                                await migrateThemeIdentity(oldName, newName);
+                            }
+                        }
                         await buildThemeUI();
 
                         const msgParts = [];
@@ -7730,16 +7767,27 @@ html[data-tm-chat-font-lock="1"] body #chat .mes .mes_text span:not([class*="fa-
                     let successCount = 0;
                     let errorCount = 0;
                     const BATCH_SAVE_CONCURRENCY = isLuker ? 1 : 4;
+                    const importNames = new Set(Array.from(originalSelect.options).map(option => option.value));
 
                     for (let i = 0; i < files.length; i += BATCH_SAVE_CONCURRENCY) {
                         const chunk = files.slice(i, i + BATCH_SAVE_CONCURRENCY);
                         await Promise.all(chunk.map(async (file) => {
+                            let reservedName = '';
                             try {
                                 const fileContent = await file.text();
                                 const themeObject = JSON.parse(fileContent);
                                 if (typeof themeObject?.name === 'string') themeObject.name = themeObject.name.trim();
                                 if (themeObject && themeObject.name && ['main_text_color', 'custom_css', 'blur_tint_color', 'border_color'].some(k => typeof themeObject[k] === 'string')) {
+                                    const importFolders = cleanThemeFolders([...themeObject.name.matchAll(/\[(.*?)\]/g)].map(match => match[1]));
+                                    if (importFolders.length) {
+                                        themeObject.name = makeCleanThemeName(themeObject.name, importNames);
+                                    }
+                                    if (importNames.has(themeObject.name)) throw new Error('同名主题已存在');
+                                    importNames.add(themeObject.name);
+                                    reservedName = themeObject.name;
                                     await saveTheme(themeObject);
+                                    reservedName = '';
+                                    setThemeFolders(themeObject.name, importFolders);
                                     usage[themeObject.name] = { ...usage[themeObject.name], imported: Date.now() };
                                     const importedSummary = summarizeThemeColorsOnly(themeObject);
                                     if (importedSummary) {
@@ -7758,6 +7806,7 @@ html[data-tm-chat-font-lock="1"] body #chat .mes .mes_text span:not([class*="fa-
                                     errorCount++;
                                 }
                             } catch (err) {
+                                if (reservedName) importNames.delete(reservedName);
                                 console.error(`处理文件 "${file.name}" 时出错:`, err);
                                 errorCount++;
                             }
@@ -7765,6 +7814,7 @@ html[data-tm-chat-font-lock="1"] body #chat .mes .mes_text span:not([class*="fa-
                     }
 
                     saveJSON(STATS_KEY, usage);
+                    saveThemeFolders();
                     knownSelectThemeNames = new Set(Array.from(originalSelect.options).map(o => o.value).filter(Boolean));
                     await buildThemeUI();
                     toastr.success(`批量导入完成！成功 ${successCount} 个${errorCount > 0 ? `，失败 ${errorCount} 个` : ''}（无需刷新网页，直接点击即可使用）！`);
@@ -7781,7 +7831,9 @@ html[data-tm-chat-font-lock="1"] body #chat .mes .mes_text span:not([class*="fa-
                             toastr.error('标签名包含非法字符且过滤后为空，操作已取消。');
                             return;
                         }
-                        await performBatchRename(oldName => addTagToThemeName(oldName, cleanTag));
+                        const count = updateThemeFolders([...selectedForBatch], folders => [...folders, cleanTag]);
+                        await buildThemeUI();
+                        toastr.success('已更新 ' + count + ' 套主题的标签。');
                     }
                 });
                 
@@ -7795,7 +7847,9 @@ html[data-tm-chat-font-lock="1"] body #chat .mes .mes_text span:not([class*="fa-
                     if (selectedForBatch.size === 0) { toastr.info('请先选择至少一个主题。'); return; }
                     const tagToRemove = prompt('请输入要移除的标签（等同于将所选美化从以该标签命名的文件夹移出）：');
                     if (tagToRemove && tagToRemove.trim()) {
-                        await performBatchRename(oldName => removeTagFromThemeName(oldName, tagToRemove));
+                        const count = updateThemeFolders([...selectedForBatch], folders => folders.filter(folder => folder !== sanitizeTagText(tagToRemove)));
+                        await buildThemeUI();
+                        toastr.success('已更新 ' + count + ' 套主题的标签。');
                     }
                 });
                 document.querySelector('#batch-delete-btn').addEventListener('click', performBatchDelete);
@@ -7842,7 +7896,7 @@ html[data-tm-chat-font-lock="1"] body #chat .mes .mes_text span:not([class*="fa-
                     else if (action === 'rename') {
                         armUiActionCooldown(420);
                         const oldName = themeName;
-                        const rawNewName = prompt(`请输入新名称（保留 [标签] 可维持对应文件夹分类）：`, oldName);
+                        const rawNewName = prompt(`请输入新名称（分组将自动保留）：`, oldName);
                         const newName = rawNewName ? rawNewName.trim() : '';
                         if (newName && newName !== oldName) {
                             if (findSelectOptionByValue(originalSelect, newName)) {
@@ -7887,80 +7941,18 @@ html[data-tm-chat-font-lock="1"] body #chat .mes .mes_text span:not([class*="fa-
                 async function performFolderAction(folderName, action) {
                     if (!allParsedThemes.some(theme => theme.tags.includes(folderName))) return;
                     armUiActionCooldown(420);
+                    let newFolder = '';
                     if (action === 'rename') {
-                        const oldFolderName = folderName;
-                        const rawNewFolderName = prompt('请输入新的文件夹名称:', oldFolderName);
-
-                        if (rawNewFolderName && rawNewFolderName.trim()) {
-                            const cleanNewFolder = sanitizeTagText(rawNewFolderName);
-                            if (!cleanNewFolder) {
-                                toastr.error('文件夹名称不能包含特殊括号或非法字符。');
-                                return;
-                            }
-                            if (cleanNewFolder === oldFolderName) return;
-
-                            showLoader();
-                            const currentThemesForOp = (typeof window.baibaokuHydrateTheme === 'function') ? [] : await getAllThemesFromAPI();
-                            const themesToRename = allParsedThemes.filter(t => t.tags.includes(oldFolderName));
-                            const activeNamesSet = new Set(Array.from(originalSelect.options).map(o => o.value).filter(Boolean));
-                            for (const theme of themesToRename) {
-                                const oldName = theme.value;
-                                const newName = replaceTagInThemeName(oldName, oldFolderName, cleanNewFolder);
-                                if (newName === oldName) continue;
-                                if (activeNamesSet.has(newName)) {
-                                    toastr.warning(`目标主题 "${newName}" 已存在，跳过重命名 "${oldName}" 以防覆盖丢失。`);
-                                    continue;
-                                }
-                                let themeObject = (typeof window.baibaokuHydrateTheme === 'function') ? (await fetchFullThemeFromServer(oldName)) : currentThemesForOp.find(t => t.name === oldName);
-                                if (themeObject) {
-                                    themeObject = await resolveFullTheme(themeObject);
-                                    if (themeObject.__baibaokuLazyTheme === true) {
-                                        console.error(`重命名文件夹：无法取回主题 "${oldName}" 的完整数据，为避免覆盖丢失真实数据，已跳过。`);
-                                        toastr.error(`主题 "${oldName}" 完整数据获取失败，已跳过以避免数据丢失。`);
-                                        continue;
-                                    }
-                                    if (!await commitRename(oldName, newName, themeObject)) continue;
-                                    activeNamesSet.delete(oldName);
-                                    activeNamesSet.add(newName);
-                                }
-                            }
-                            migrateFolderIdentity(oldFolderName, cleanNewFolder);
-                            hideLoader();
-                            toastr.success(`文件夹 "${oldFolderName}" 已重命名为 "${cleanNewFolder}"（预览图与所有绑定已同步更新）`);
-                            await buildThemeUI();
-                        }
-                    } else if (action === 'dissolve') {
-                        const categoryName = folderName;
-                        if (!confirm(`确定要解散文件夹 "${categoryName}" 吗？`)) return;
-
-                        showLoader();
-                        const currentThemesForOp = (typeof window.baibaokuHydrateTheme === 'function') ? [] : await getAllThemesFromAPI();
-                        const themesToUpdate = allParsedThemes.filter(t => t.tags.includes(categoryName)).map(t => t.value);
-                        const activeNamesSet = new Set(Array.from(originalSelect.options).map(o => o.value).filter(Boolean));
-                        for (const oldName of themesToUpdate) {
-                            const newName = removeTagFromThemeName(oldName, categoryName);
-                            if (newName === oldName) continue;
-                            if (activeNamesSet.has(newName)) {
-                                toastr.warning(`目标主题 "${newName}" 已存在，跳过 "${oldName}" 以防覆盖丢失。`);
-                                continue;
-                            }
-                            let themeObject = (typeof window.baibaokuHydrateTheme === 'function') ? (await fetchFullThemeFromServer(oldName)) : currentThemesForOp.find(t => t.name === oldName);
-                            if (!themeObject) continue;
-                            themeObject = await resolveFullTheme(themeObject);
-                            if (themeObject.__baibaokuLazyTheme === true) {
-                                console.error(`解散文件夹：无法取回主题 "${oldName}" 的完整数据，为避免覆盖丢失真实数据，已跳过。`);
-                                toastr.error(`主题 "${oldName}" 完整数据获取失败，已跳过以避免数据丢失。`);
-                                continue;
-                            }
-                            if (!await commitRename(oldName, newName, themeObject)) continue;
-                            activeNamesSet.delete(oldName);
-                            activeNamesSet.add(newName);
-                        }
-                        migrateFolderIdentity(categoryName, null);
-                        hideLoader();
-                        toastr.success(`文件夹 "${categoryName}" 已解散（预览图与所有绑定已同步保留）！`);
-                        await buildThemeUI();
-                    }
+                        const input = prompt('请输入新的文件夹名称:', folderName);
+                        if (!input?.trim()) return;
+                        newFolder = sanitizeTagText(input);
+                        if (!newFolder || newFolder === '未分类' || newFolder === '⭐ 收藏夹') { toastr.error('请输入有效的文件夹名称。'); return; }
+                        if (newFolder === folderName) return;
+                    } else if (!confirm('确定要解散文件夹「' + folderName + '」吗？')) return;
+                    updateThemeFolders(allParsedThemes.map(theme => theme.value), tags => tags.flatMap(tag => tag === folderName ? (newFolder ? [newFolder] : []) : [tag]));
+                    migrateFolderIdentity(folderName, newFolder || null);
+                    await buildThemeUI();
+                    toastr.success(newFolder ? '文件夹已重命名为「' + newFolder + '」' : '文件夹已解散，主题和关联信息已保留。');
                 }
 
                 contentWrapper.addEventListener('click', async (event) => {
@@ -8076,7 +8068,7 @@ html[data-tm-chat-font-lock="1"] body #chat .mes .mes_text span:not([class*="fa-
                 function onActiveThemeChanged() {
                     const activeNow = getCurrentActiveThemeName();
                     if (!activeNow || activeNow === lastActive) return;
-                    if (lastActive) {
+                    if (lastActive && !identityRenameTargets.has(activeNow)) {
                         usage[activeNow] = { ...usage[activeNow], count: usageCount(activeNow) + 1 };
                         saveJSON(STATS_KEY, usage);
                         clearTimeout(resortTimer);
@@ -8087,9 +8079,6 @@ html[data-tm-chat-font-lock="1"] body #chat .mes .mes_text span:not([class*="fa-
                         }
                     }
                     lastActive = activeNow;
-                    if (!isLuker && sessionLiveThemes.has(activeNow) && typeof window.baibaokuHydrateTheme !== 'function') {
-                        applySessionLiveThemeToTavern(activeNow).catch(() => {});
-                    }
                     recordCurrentSystemModeAsHandled();
                     clearTimeout(styleTimer);
                     styleTimer = setTimeout(() => {

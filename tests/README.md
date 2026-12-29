@@ -2,7 +2,9 @@
 
 `folder-selection.cjs` 使用 Playwright 驱动实际 Luker 页面，读取本仓库的 `script.js` 和 `style.css`，通过原生主题接口验证批量解散的实际结果。
 
-`compact-ui.cjs` 创建 492 套主题，验证紧凑主题库、组合筛选和独立窗口。`panel-actions.cjs` 使用两套主题验证独立窗口中的主题管理操作、关联迁移和背景绑定。三个测试应串行运行，避免同时写入隔离实例的设置。
+`compact-ui.cjs` 创建 492 套主题，验证紧凑主题库、组合筛选、分组备份和独立窗口。`panel-actions.cjs` 使用两套主题验证独立窗口中的主题管理操作、关联迁移和背景绑定。`legacy-migration.cjs` 使用原生接口验证旧前缀、重名和 503 失败重试。浏览器脚本应串行运行，避免同时写入隔离实例的设置。
+
+`folder-store.cjs` 在 Node.js VM 中运行真实源码函数，模拟原生改名失败，验证映射读取与迁移边界、内置只读、统计及关联继承、切换事件后的 CSS 写入顺序。此项不需要浏览器或服务。
 
 ## 运行环境
 
@@ -14,6 +16,8 @@
 
 ```powershell
 $env:THEME_MANAGER_TEST_URL = 'http://127.0.0.1:18763/'
+node tests/folder-store.cjs
+node tests/legacy-migration.cjs
 node tests/folder-selection.cjs
 node tests/compact-ui.cjs
 node tests/panel-actions.cjs
@@ -22,6 +26,15 @@ node tests/panel-actions.cjs
 如需验证其他源码副本，可将 `THEME_MANAGER_SOURCE_ROOT` 指向同时包含 `script.js` 和 `style.css` 的目录。默认使用当前仓库源码。
 
 ## 验证内容
+
+### 无痕分组与旧前缀
+
+- 服务器显式空映射不与旧本地映射合并；仅服务器缺少字段时读取本地旧数据。
+- 两个旧分组的同名主题与干净原版并存，迁移不覆盖任何原版；当前主题和使用次数、收藏、字号、角色等关联继承到新名称。
+- 原生改名返回 503 时保留原主题及分组，刷新仅重试未完成项；内置主题不参与迁移。
+- 导入旧版备份时通过持久化的旧名对应关系恢复使用记录、收藏及角色绑定，同名主题不混淆。
+- 移组、增删标签及解散只修改映射，跨页操作保持主题文件名不变，分组备份可以即时导入恢复。
+- 批量导入带前缀的同名主题时各自保留，干净同名导入跳过；当前主题和原始文件内容不变。
 
 ### 紧凑主题库与独立窗口
 

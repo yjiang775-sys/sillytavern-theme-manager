@@ -2,8 +2,8 @@
   "name": "Theme Manager",
   "display_name": "美化批量管理器（懒人三改） · Luker",
   "author": "懒人三改",
-  "version": "1.0.1-luker.3",
-  "description": "Luker 2.11.0-beta.2 兼容版 v0.3，紧凑主题库、组合筛选与分页批量管理，可从魔法棒打开独立管理窗口。",
+  "version": "1.0.1-luker.4",
+  "description": "Luker 2.11.0-beta.2 兼容版 v0.4，无痕分组、旧前缀迁移、紧凑主题库与魔法棒独立管理窗口。",
   "requires": [],
   "js": "script.js",
   "css": "style.css"

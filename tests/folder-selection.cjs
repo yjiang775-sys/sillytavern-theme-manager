@@ -9,7 +9,7 @@ const prefix = 'TM-P2-' + Date.now();
 const folders = ['A', 'B', 'C'].map(letter => prefix + '-' + letter);
 const fixtures = folders.flatMap((folder, group) => Array.from({ length: 6 }, (_, i) => ({
     folder,
-    name: `[${folder}]${prefix}-${String.fromCharCode(65 + group)}${i + 1}`,
+    name: `${prefix}-${String.fromCharCode(65 + group)}${i + 1}`,
 })));
 
 (async () => {
@@ -73,6 +73,7 @@ const fixtures = folders.flatMap((folder, group) => Array.from({ length: 6 }, (_
         await page.evaluate(async ({ fixtures, folders }) => {
             const ctx = SillyTavern.getContext();
             const preferences = {
+                themeManager_themeFolders: Object.fromEntries(fixtures.map(({ name, folder }) => [name, [folder]])),
                 themeManager_viewMode: 'folders',
                 themeManager_listLayout: 'grouped',
                 themeManager_favoritesOnly: false,
@@ -167,10 +168,12 @@ const fixtures = folders.flatMap((folder, group) => Array.from({ length: 6 }, (_
         await dissolve(true);
         await page.waitForFunction(({ prefix, folder }) => {
             const entries = SillyTavern.getContext().themes.list().filter(theme => theme.name.includes(prefix));
-            return entries.length === 18 && entries.every(theme => !theme.name.startsWith('[' + folder + ']'));
+            const map = SillyTavern.getContext().extensionSettings['theme-manager'].themeManager_themeFolders; return entries.length === 18 && entries.every(theme => !(map[theme.name] || []).includes(folder));
         }, { prefix, folder: folders[1] });
         assert.equal(confirmations, 2);
-        const expected = fixtures.map(({ name, folder }) => folder === folders[1] ? name.replace('[' + folder + ']', '') : name).sort();
+        const expected = fixtures.map(({ name }) => name).sort();
+        const memberships = await page.evaluate(() => SillyTavern.getContext().extensionSettings['theme-manager'].themeManager_themeFolders);
+        for (const fixture of fixtures) assert.deepEqual(memberships[fixture.name], fixture.folder === folders[1] ? [] : [fixture.folder]);
         assert.deepEqual(await names(), expected, '仅仍选中的文件夹应被解散，包含该文件夹在其他页的主题');
         await page.waitForFunction(() => !document.querySelector('.folder-select-checkbox:checked'));
         assert.equal(await page.locator('.theme-category-title.selected-for-batch').count(), 0);

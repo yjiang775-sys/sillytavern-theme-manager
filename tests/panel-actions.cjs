@@ -7,7 +7,7 @@ assert(process.env.THEME_MANAGER_TEST_URL, '请设置隔离环境地址 THEME_MA
 const root = path.resolve(process.env.THEME_MANAGER_SOURCE_ROOT || path.join(__dirname, '..'));
 const prefix = 'TM-A3-' + Date.now();
 const folders = [prefix + '-甲组', prefix + '-乙组'];
-const names = ['[' + folders[0] + ']' + prefix + '-长名称主题一', '[' + folders[1] + ']' + prefix + '-长名称主题二'];
+const names = [prefix + '-长名称主题一', prefix + '-长名称主题二'];
 const png = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jX1sAAAAASUVORK5CYII=', 'base64');
 const output = fs.mkdtempSync(path.join(os.tmpdir(), 'theme-manager-actions-'));
 
@@ -15,8 +15,10 @@ const output = fs.mkdtempSync(path.join(os.tmpdir(), 'theme-manager-actions-'));
     const browser = await chromium.launch({ headless: true, ...(process.env.THEME_MANAGER_CHROME ? { executablePath: process.env.THEME_MANAGER_CHROME } : {}) });
     const page = await browser.newPage({ viewport: { width: 375, height: 850 }, isMobile: true, hasTouch: true });
     const errors = [];
+    const themeWrites = [];
     let original;
     page.on('pageerror', error => errors.push(error.stack));
+    page.on('request', request => { if (/\/api\/themes\/(save|rename|delete)(?:$|[?-])/.test(request.url())) themeWrites.push(request.url()); });
     await page.route('**/sillytavern-theme-manager/*', route => {
         const file = new URL(route.request().url()).pathname.split('/').pop();
         return ['script.js', 'style.css'].includes(file) ? route.fulfill({ path: path.join(root, file) }) : route.continue();
@@ -57,12 +59,13 @@ const output = fs.mkdtempSync(path.join(os.tmpdir(), 'theme-manager-actions-'));
         await page.locator('#backgrounds-drawer-toggle').click();
         await page.waitForSelector('#bg_menu_content .bg_example[bgfile]', { state: 'attached' });
         await page.locator('#backgrounds-drawer-toggle').click();
-        await page.evaluate(async ({ names, original, png }) => {
+        await page.evaluate(async ({ names, folders, original, png }) => {
             const ctx = SillyTavern.getContext();
             for (const [index, name] of names.entries()) await ctx.themes.save(name, { name, blur_tint_color: index ? '#f3f3f3' : '#303030', main_text_color: index ? '#202020' : '#eeeeee', border_color: index ? '#cccccc' : '#555555', quote_text_color: index ? '#985838' : '#ddaa66', custom_css: '' }, { saveSettings: false });
             await ctx.themes.apply(original.active.name, { source: original.active.source });
             await new Promise(resolve => setTimeout(resolve, 650)); // 等主题目录的 300ms 观察器完成，再写入测试偏好。
             const prefs = {
+                themeManager_themeFolders: Object.fromEntries(names.map((name, i) => [name, [folders[i]]])),
                 themeManager_collapsed: true, themeManager_wandEntry: true, themeManager_viewMode: 'folders', themeManager_listLayout: 'flat',
                 themeManager_groupMode: 'custom', themeManager_galleryFilter: '__all__', themeManager_galleryColorFilter: '__favorites__',
                 themeManager_favoritesOnly: false, themeManager_galleryPageSize: 8, themeManager_sort: 'default', themeManager_autoCapturePreview: false,
@@ -81,7 +84,7 @@ const output = fs.mkdtempSync(path.join(os.tmpdir(), 'theme-manager-actions-'));
                     tx.oncomplete = () => { request.result.close(); resolve(); }; tx.onerror = () => reject(tx.error);
                 };
             });
-        }, { names, original, png: [...png] });
+        }, { names, folders, original, png: [...png] });
         await save();
         await page.reload({ waitUntil: 'domcontentloaded' }); await ready();
         assert.equal(await page.evaluate(() => SillyTavern.getContext().extensionSettings['theme-manager'].themeManager_galleryColorFilter), '__all__', '非当前维度的旧收藏筛选也应持久化迁移');
@@ -99,11 +102,14 @@ const output = fs.mkdtempSync(path.join(os.tmpdir(), 'theme-manager-actions-'));
         page.once('dialog', dialog => dialog.accept(renamed));
         await menu(names[0], 'rename'); await exists(renamed);
         await page.waitForFunction(name => !!document.querySelector('.theme-item[data-value="' + name + '"]'), renamed);
+        const writesBeforeMove = themeWrites.length;
         await menu(renamed, 'move');
         await page.locator('.tm-move-folder-chip[data-target-folder="' + folders[1] + '"]').click();
-        const moved = '[' + folders[1] + '] ' + prefix + '-长名称主题一-改名';
+        const moved = renamed;
+        await page.waitForFunction(({ name, folder }) => SillyTavern.getContext().extensionSettings['theme-manager'].themeManager_themeFolders[name]?.[0] === folder, { name: moved, folder: folders[1] });
         await exists(moved);
         await page.waitForFunction(name => !!document.querySelector('.theme-item[data-value="' + name + '"]'), moved);
+        assert.equal(themeWrites.length, writesBeforeMove, '无痕移组不保存、改名或删除主题文件');
         assert.equal(await page.locator('dialog.tm-manager-popup[open]').count(), 1, '移动只关闭自己的子弹窗');
         const migrated = await page.evaluate(async name => {
             const store = SillyTavern.getContext().extensionSettings['theme-manager'];
@@ -171,6 +177,35 @@ const output = fs.mkdtempSync(path.join(os.tmpdir(), 'theme-manager-actions-'));
         assert.match(await page.locator('#tm-selection-summary').innerText(), /0 套主题 · 1 个文件夹/);
         assert(await page.locator('#batch-delete-btn').isDisabled()); assert(await page.locator('#batch-dissolve-btn').isEnabled());
         await page.locator('#batch-edit-btn').click();
+        const folderAction = async (folder, action) => {
+            await page.locator('#tm-groups-btn').click();
+            await page.locator('.tm-library-sheet').getByRole('button', { name: '管理分组 / 选择文件夹' }).click();
+            await page.getByRole('button', { name: '管理分组 ' + folder, exact: true }).click();
+            await page.locator('.tm-action-sheet [data-menu-action="' + action + '"]').click();
+        };
+        const groupWrites = themeWrites.length;
+        const groupUsage = await page.evaluate(name => SillyTavern.getContext().extensionSettings['theme-manager'].themeManager_usage[name], moved);
+        const renamedFolder = folders[1] + '-新名称';
+        page.once('dialog', dialog => dialog.accept(renamedFolder));
+        await folderAction(folders[1], 'rename');
+        await page.waitForFunction(({ name, folder }) => SillyTavern.getContext().extensionSettings['theme-manager'].themeManager_themeFolders[name]?.[0] === folder, { name: moved, folder: renamedFolder });
+        page.once('dialog', dialog => dialog.accept());
+        await folderAction(renamedFolder, 'dissolve');
+        await page.waitForFunction(name => SillyTavern.getContext().extensionSettings['theme-manager'].themeManager_themeFolders[name]?.length === 0, moved);
+        await exists(moved); await exists(names[1]);
+        assert.equal(themeWrites.length, groupWrites, '文件夹改名和解散不写主题文件');
+        assert.deepEqual(await page.evaluate(name => SillyTavern.getContext().extensionSettings['theme-manager'].themeManager_usage[name], moved), groupUsage);
+        await page.locator('#batch-edit-btn').click();
+        await page.locator('.theme-item[data-value="' + moved + '"] .theme-item-name').click();
+        page.once('dialog', dialog => dialog.accept('测试新标签'));
+        await page.locator('#batch-add-tag-btn').click();
+        await page.waitForFunction(name => SillyTavern.getContext().extensionSettings['theme-manager'].themeManager_themeFolders[name]?.includes('测试新标签'), moved);
+        page.once('dialog', dialog => dialog.accept('测试新标签'));
+        await page.locator('#batch-delete-tag-btn').click();
+        await page.waitForFunction(name => SillyTavern.getContext().extensionSettings['theme-manager'].themeManager_themeFolders[name]?.length === 0, moved);
+        await page.locator('#batch-edit-btn').click();
+        assert.equal(themeWrites.length, groupWrites, '增删标签不写主题文件');
+        console.log('通过，无痕移组、文件夹改名与解散不写主题文件，主题及统计保留');
         page.once('dialog', dialog => dialog.dismiss()); await menu(moved, 'delete'); await exists(moved);
         await page.locator('#theme-gallery-toggle-btn').click();
         await page.waitForSelector('.theme-gallery-card');
@@ -199,6 +234,24 @@ const output = fs.mkdtempSync(path.join(os.tmpdir(), 'theme-manager-actions-'));
         await menu(moved, 'delete');
         await page.waitForFunction(name => !SillyTavern.getContext().themes.list().some(theme => theme.key === name), moved);
         await page.waitForFunction(() => document.querySelectorAll('.theme-content .theme-item').length === 1);
+        await page.locator('#tm-preview-settings-btn').click();
+        const importChooser = page.waitForEvent('filechooser');
+        await page.locator('#batch-import-btn').click();
+        await (await importChooser).setFiles(['导入甲', '导入乙', ''].map((folder, i) => ({
+            name: 'qa-import-' + i + '.json', mimeType: 'application/json',
+            buffer: Buffer.from(JSON.stringify({ name: (folder ? '[' + folder + ']' : '') + names[1], main_text_color: '#12ab34', custom_css: '' })),
+        })));
+        await page.waitForFunction(() => document.querySelectorAll('.theme-content .theme-item').length === 3);
+        const importState = await page.evaluate(async base => {
+            const ctx = SillyTavern.getContext(), store = ctx.extensionSettings['theme-manager'];
+            const { readThemeDocument } = await import('/scripts/named-resource-read.js');
+            return { folders: [store.themeManager_themeFolders[base + '（2）'], store.themeManager_themeFolders[base + '（3）']], original: await readThemeDocument(base, { source: 'user' }), active: ctx.themes.getActive().key, stats: store.themeManager_usage[base + '（2）'] };
+        }, names[1]);
+        assert.deepEqual(importState.folders, [['导入甲'], ['导入乙']]);
+        assert.equal(importState.original.main_text_color, '#202020', '带前缀导入与干净重名导入均不覆盖原件');
+        assert.equal(importState.active, names[1], '批量导入不改变当前主题'); assert(importState.stats.imported > 0);
+        await close('.tm-preview-settings-dialog');
+        console.log('通过，批量导入清理前缀并保留分组，同批同名主题互不覆盖，干净重名跳过且当前主题保持不变');
         await page.locator('dialog.tm-manager-popup > .popup-button-close').click();
         assert.deepEqual(errors, []);
         console.log('通过，字号/随机范围/日夜入口、合成触摸防误触、文件夹选择、删除确认与取消、紧凑按钮、长名省略和折叠恢复；截图：' + output);
