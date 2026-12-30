@@ -1425,6 +1425,14 @@
 
                     // 2. 无可用截图时先参考页面配色，再用绑定背景与模拟配色兜底。
                     const boundBg = themeBackgroundBindings[themeName];
+                    if (!c12 && force && isLuker && themesWithPreviewImage.has(themeName)) {
+                        const doc = await fetchFullThemeFromServer(themeName);
+                        if (doc) {
+                            persistedPaletteSummaries[themeName] = summarizeThemeColorsOnly(doc);
+                            resolvedThemePaletteCache.clear();
+                            queueSavePaletteSummaries();
+                        }
+                    }
                     if (!c12) c12 = classifyUi(persistedPaletteSummaries[themeName]);
                     const palette = c12 ? null : await getResolvedOfflinePalette(themeName, boundBg);
                     if (!c12) c12 = classifyUi(persistedPaletteSummaries[themeName]);
