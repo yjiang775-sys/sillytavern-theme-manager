@@ -161,12 +161,45 @@ const oldName = '[' + prefix + ']' + names[1];
         await close('.tm-preview-dialog');
         await page.waitForFunction(name => { const cards = document.querySelectorAll('.theme-gallery-card'); return cards.length === 1 && cards[0].dataset.value === name; }, names[1]);
         console.log('通过：红色截图替换为蓝色后，当前红色筛选立即更新');
+        await light.evaluate(element => element.remove());
+        await page.evaluate(async active => { await SillyTavern.getContext().themes.apply(active.name, { source: active.source }); }, original.active);
+        await page.evaluate(async name => {
+            const ctx = SillyTavern.getContext();
+            if (!await ctx.themes.save(name, { name, main_text_color: '#eeeeee', blur_tint_color: '#c80000', border_color: '#c80000', custom_css: '' }, { saveSettings: false })) throw new Error('修改测试主题配色失败');
+            await new Promise((resolve, reject) => {
+                const request = indexedDB.open('ThemeManagerPreviewImages', 1);
+                request.onsuccess = () => {
+                    const tx = request.result.transaction('previewImages', 'readwrite');
+                    tx.objectStore('previewImages').put(new Blob(['broken-preview'], { type: 'image/png' }), name);
+                    tx.oncomplete = () => { request.result.close(); resolve(); };
+                    tx.onerror = () => reject(tx.error);
+                };
+                request.onerror = () => reject(request.error);
+            });
+        }, names[0]);
+        const fallbackReadStart = reads.length;
+        await page.locator('#tm-groups-btn').click();
+        await page.locator('#tm-recalc-colors-btn').click();
+        await page.waitForFunction(name => {
+            const cached = JSON.parse(localStorage.getItem('themeManager_themeColorsV1') || '{}')[name];
+            return cached?.c12 === '红色' && cached.fromPreview === false;
+        }, names[0]);
+        assert(reads.slice(fallbackReadStart).includes(names[0]), '损坏截图强制重算时读取最新主题');
+        await close('.tm-library-sheet');
+        await page.waitForFunction(() => document.querySelectorAll('.theme-gallery-card').length === 2);
+        console.log('通过：截图损坏后强制识色读取最新页面配色，主题重新进入红色筛选');
         await page.locator('dialog.tm-manager-popup > .popup-button-close').click();
         await page.waitForFunction(() => !!document.querySelector('#user-settings-block #theme-manager-panel'));
         assert(await page.locator('#theme-manager-content').evaluate(element => element.hidden));
         assert.equal(errors.length, 0, errors.join('\n'));
         console.log('通过：深浅色主题、四种宽度、30px 卡片按钮、关闭还原；截图：' + output);
     } catch (error) {
+        console.error('失败时识色状态：', await page.evaluate(names => names.map(name => ({
+            name, color: JSON.parse(localStorage.getItem('themeManager_themeColorsV1') || '{}')[name],
+            palette: JSON.parse(localStorage.getItem('themeManager_paletteSummariesV2') || '{}')[name],
+        })), names).catch(() => null));
+        console.error('测试主题读取：', reads.filter(name => names.includes(name)));
+        console.error('页面异常：', errors);
         await page.screenshot({ path: path.join(output, 'failure.png') }).catch(() => {});
         console.error('截图目录：' + output); throw error;
     } finally {

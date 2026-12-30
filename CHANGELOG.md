@@ -1,5 +1,7 @@
 # 美化批量管理器（懒人三改）更新日志
 
+> 本文件作为历史归档保留，不再追加新版本条目。后续正式版本的更新内容统一在 [GitHub Releases](https://github.com/yjiang775-sys/sillytavern-theme-manager/releases) 发布时汇总；开发与测试阶段通过提交及 PR 记录追溯。
+
 ## v0.3 · 2026-12-29
 
 适配 Luker 2.11.0-beta.2（`aa934054c`）。扩展清单版本为 `1.0.1-luker.3`。
