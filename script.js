@@ -7,11 +7,18 @@
         const saveAsButton = document.querySelector('#ui-preset-save-button');
 
         if (originalSelect && updateButton && saveAsButton && window.SillyTavern?.getContext && !document.querySelector('#theme-manager-panel')) {
-            console.log("美化批量管理器（懒人三改） v1.0.1 · Luker 0.4: 初始化...");
+            console.log("美化批量管理器（懒人三改） v1.0.1 · Luker 0.5: 初始化...");
             clearInterval(initInterval);
 
             try {
-                const { getRequestHeaders, showLoader, hideLoader, callGenericPopup, extensionSettings, saveSettingsDebounced, powerUserSettings, POPUP_TYPE } = SillyTavern.getContext();
+                const { getRequestHeaders, showLoader, hideLoader, callGenericPopup: hostCallGenericPopup, extensionSettings, saveSettingsDebounced, powerUserSettings, POPUP_TYPE } = SillyTavern.getContext();
+                function callGenericPopup(content, type, inputValue = '', popupOptions = {}) {
+                    return hostCallGenericPopup(content, type, inputValue, {
+                        ...popupOptions,
+                        animation: 'none',
+                        className: `tm-popup ${popupOptions.className || ''}`.trim(),
+                    });
+                }
                 const FAVORITES_KEY = 'themeManager_favorites';
                 const COLLAPSE_KEY = 'themeManager_collapsed';
                 const CATEGORY_ORDER_KEY = 'themeManager_categoryOrder';
@@ -1377,11 +1384,12 @@
                     return classifyRgbSamplesToColor12(samples);
                 }
 
-                function buildThemeColorSignature(themeName) {
+                function buildThemeColorSignature(themeName, fromPreview = themeColorCache[themeName]?.fromPreview === true) {
                     const hasP = themesWithPreviewImage.has(themeName) ? '1' : '0';
+                    if (hasP === '1' && fromPreview) return JSON.stringify([3, hasP]);
                     const bBg = themeBackgroundBindings[themeName] || '';
                     const pSum = persistedPaletteSummaries[themeName];
-                    return JSON.stringify([2, hasP, bBg, pSum?.blur_tint_color, pSum?.border_color, pSum?.localCssBg,
+                    return JSON.stringify([3, hasP, bBg, pSum?.blur_tint_color, pSum?.border_color, pSum?.localCssBg,
                         pSum?.chat_tint_color, pSum?.bot_mes_blur_tint_color, pSum?.user_mes_blur_tint_color, pSum?.bodyBg]);
                 }
 
@@ -1394,8 +1402,9 @@
                         return cached.c12;
                     }
 
-                    let c12 = classifyUi(persistedPaletteSummaries[themeName]);
-                    if (!c12 && themesWithPreviewImage.has(themeName)) {
+                    let c12 = null;
+                    let fromPreview = false;
+                    if (themesWithPreviewImage.has(themeName)) {
                         try {
                             const blob = await getThemePreviewImage(themeName);
                             if (blob) {
@@ -1405,6 +1414,7 @@
                                     const samples = sampleImageElementRgb(im, 24);
                                     if (samples) {
                                         c12 = classifyRgbSamplesToColor12(samples);
+                                        fromPreview = true;
                                     }
                                 } finally {
                                     URL.revokeObjectURL(objUrl);
@@ -1413,9 +1423,11 @@
                         } catch (_pe) { /* fallback below */ }
                     }
 
-                    // 2. 若尚未抓拍，但绑定了本地背景图（或主题自带本地背景图），直接读取本地背景缩略图并与主题配色叠加融合识别（0外网流量！）
+                    // 2. 无可用截图时先参考页面配色，再用绑定背景与模拟配色兜底。
                     const boundBg = themeBackgroundBindings[themeName];
+                    if (!c12) c12 = classifyUi(persistedPaletteSummaries[themeName]);
                     const palette = c12 ? null : await getResolvedOfflinePalette(themeName, boundBg);
+                    if (!c12) c12 = classifyUi(persistedPaletteSummaries[themeName]);
                     if (!c12 && palette && palette.localBgThumb) {
                         let bgImg = await loadLocalImgForColorSample(palette.localBgThumb, 1600);
                         if (!bgImg && palette.localBgFallback && palette.localBgFallback !== palette.localBgThumb) {
@@ -1452,7 +1464,7 @@
 
                     if (!VALID_COLOR_12_SET.has(c12)) c12 = '灰色';
                     if (persistedPaletteSummaries[themeName] || themesWithPreviewImage.has(themeName) || boundBg) {
-                        themeColorCache[themeName] = { c12, sig: buildThemeColorSignature(themeName) };
+                        themeColorCache[themeName] = { c12, fromPreview, sig: buildThemeColorSignature(themeName, fromPreview) };
                     }
                     queueSaveThemeColorCache();
                     return c12;
@@ -4108,8 +4120,11 @@ html[data-tm-opaque-panels="1"] body .swal2-popup {
                     managerPanel.classList.add('tm-standalone');
                     setCollapsed(false, false);
                     try {
-                        await ensureThemeListInitialized();
                         managerWindowTask = callGenericPopup(box, POPUP_TYPE.DISPLAY, null, { large: true, className: 'tm-manager-popup', allowVerticalScrolling: true });
+                        ensureThemeListInitialized().catch(error => {
+                            console.error('[Theme Manager] 加载主题列表失败:', error);
+                            toastr.error('加载主题失败，请关闭窗口后重试。');
+                        });
                         await managerWindowTask;
                     } finally {
                         anchor.replaceWith(managerPanel);
@@ -5083,7 +5098,7 @@ html[data-tm-opaque-panels="1"] body .swal2-popup {
 
                     // 先确保旧主题的 180B 配色摘要已就绪（只跑一次，零内存驻留）
                     const entries = isLuker ? new Map(nativeThemes.list().map(entry => [entry.key, entry])) : null;
-                    if (!isLuker && !isSyncingOfflinePalettes && themesList.some(name => !persistedPaletteSummaries[name])) {
+                    if (!isLuker && !isSyncingOfflinePalettes && themesList.some(name => !themesWithPreviewImage.has(name) && !persistedPaletteSummaries[name])) {
                         await syncAllOfflineThemePalettesOnce({ silent: true });
                     }
                     if (runId !== colorScanRunId) return;
@@ -5112,7 +5127,7 @@ html[data-tm-opaque-panels="1"] body .swal2-popup {
                                 colorScanStatusEl.textContent = `识色 ${Math.min(total, i + slice.length)}/${total}`;
                             }
                             await Promise.all(slice.map(async name => {
-                                if (isLuker && (force || !persistedPaletteSummaries[name])) {
+                                if (isLuker && !themesWithPreviewImage.has(name) && (force || !persistedPaletteSummaries[name])) {
                                     const doc = await fetchFullThemeFromServer(name, entries.get(name));
                                     if (runId !== colorScanRunId) return;
                                     if (!doc) {
@@ -6748,7 +6763,7 @@ html[data-tm-chat-font-lock="1"] body #chat .mes .mes_text span:not([class*="fa-
                     const hasPreview = Boolean(newBlob) || themesWithPreviewImage.has(themeName);
                     updateCurrentThemeBar();
 
-                    classifySingleThemeColor(themeName, { force: true }).catch(() => {});
+                    await classifySingleThemeColor(themeName, { force: true }).catch(() => {});
                     const matchingItems = Array.from(managerPanel.querySelectorAll('.theme-item'))
                         .filter(el => el.dataset.value === themeName);
 
@@ -6788,6 +6803,7 @@ html[data-tm-chat-font-lock="1"] body #chat .mes .mes_text span:not([class*="fa-
                             }
                         }
                     }
+                    if (themeGroupMode === 'color') await buildThemeUI();
                 }
 
                 function scheduleAutoCaptureForActiveTheme(targetThemeName, delayMs = 1800) {
@@ -7651,7 +7667,7 @@ html[data-tm-chat-font-lock="1"] body #chat .mes .mes_text span:not([class*="fa-
 
                 recalcColorsBtn?.addEventListener('click', async (event) => {
                     event.stopPropagation();
-                    toastr.info('正在重新识别界面背景和边框配色…');
+                    toastr.info('正在优先识别截图，无可用截图时参考页面配色…');
                     await ensureAllThemeColorsClassified({ force: true });
                 });
 

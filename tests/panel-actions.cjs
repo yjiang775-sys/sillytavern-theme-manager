@@ -18,6 +18,9 @@ const output = fs.mkdtempSync(path.join(os.tmpdir(), 'theme-manager-actions-'));
     const themeWrites = [];
     let original;
     page.on('pageerror', error => errors.push(error.stack));
+    await page.addLocatorHandler(page.locator('#toast-container .toast').first(), async () => {
+        await page.evaluate(() => toastr.remove());
+    });
     page.on('request', request => { if (/\/api\/themes\/(save|rename|delete)(?:$|[?-])/.test(request.url())) themeWrites.push(request.url()); });
     await page.route('**/sillytavern-theme-manager/*', route => {
         const file = new URL(route.request().url()).pathname.split('/').pop();
