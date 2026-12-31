@@ -7,7 +7,7 @@
         const saveAsButton = document.querySelector('#ui-preset-save-button');
 
         if (originalSelect && updateButton && saveAsButton && window.SillyTavern?.getContext && !document.querySelector('#theme-manager-panel')) {
-            console.log("美化批量管理器（懒人三改） v1.0.1 · Luker 0.7: 初始化...");
+            console.log("美化批量管理器（懒人三改） v1.0.1 · Luker 0.7.1: 初始化...");
             clearInterval(initInterval);
 
             try {
@@ -47,6 +47,7 @@
                 const CHAT_FONT_THEME_OFFSETS_KEY = 'themeManager_chatFontThemeOffsets';
                 const THEME_FOLDER_MAP_KEY = 'themeManager_themeFolders';
                 const LEGACY_THEME_NAMES_KEY = 'themeManager_legacyThemeNames';
+                const PENDING_PREVIEW_RENAMES_KEY = 'themeManager_pendingPreviewRenames';
                 const GALLERY_PAGE_SIZES = [4, 8, 12, 16, 24, 36];
 
                 // 数据存储改为服务器端 settings.json（extension_settings），localStorage 仅作迁移来源与本地镜像
@@ -110,9 +111,10 @@
 
                 let themeFolderMap = loadThemeFolderMap();
                 let legacyThemeNames = loadLegacyThemeNames();
+                let pendingPreviewRenames = loadLegacyThemeNames(PENDING_PREVIEW_RENAMES_KEY);
 
-                function loadLegacyThemeNames() {
-                    const value = loadJSON(LEGACY_THEME_NAMES_KEY, {});
+                function loadLegacyThemeNames(key = LEGACY_THEME_NAMES_KEY) {
+                    const value = loadJSON(key, {});
                     const names = Object.create(null);
                     if (value && typeof value === 'object' && !Array.isArray(value)) {
                         for (const [oldName, newName] of Object.entries(value)) if (oldName && typeof newName === 'string' && newName) names[oldName] = newName;
@@ -394,6 +396,9 @@
                         };
                         request.onsuccess = () => resolve(request.result);
                         request.onerror = () => reject(request.error);
+                    }).catch(error => {
+                        previewDbPromise = null;
+                        throw error;
                     });
                     return previewDbPromise;
                 }
@@ -434,8 +439,21 @@
                     if (!oldName || !newName || oldName === newName) return;
                     const blob = await getThemePreviewImage(oldName);
                     if (!blob) return;
-                    await saveThemePreviewImage(newName, blob);
+                    if (!await getThemePreviewImage(newName)) await saveThemePreviewImage(newName, blob);
+                    themesWithPreviewImage.add(newName);
                     await deleteThemePreviewImage(oldName);
+                }
+
+                async function migrateThemePreviewSafely(oldName, newName) {
+                    pendingPreviewRenames[oldName] = newName;
+                    saveJSON(PENDING_PREVIEW_RENAMES_KEY, pendingPreviewRenames);
+                    try {
+                        await renameThemePreviewImage(oldName, newName);
+                        delete pendingPreviewRenames[oldName];
+                        saveJSON(PENDING_PREVIEW_RENAMES_KEY, pendingPreviewRenames);
+                    } catch (error) {
+                        console.warn('[Theme Manager] 预览迁移未完成，保留记录供后续重试:', oldName, newName, error);
+                    }
                 }
 
                 async function refreshPreviewImageKeysCache() {
@@ -4370,12 +4388,16 @@ html[data-tm-opaque-panels="1"] body .swal2-popup {
                 // ===================== 核心修复：主题改名 / 文件夹改名 / 背景图改名 全量关联同步与自愈 =====================
                 async function migrateThemeIdentity(oldName, newName) {
                     if (!oldName || !newName || oldName === newName) return;
-                    setThemeFolders(newName, getRealFoldersForTheme(oldName));
+                    if (Object.hasOwn(themeFolderMap, oldName) || !Object.hasOwn(themeFolderMap, newName)) {
+                        setThemeFolders(newName, getRealFoldersForTheme(oldName));
+                    }
                     delete themeFolderMap[oldName];
                     saveThemeFolders();
                     if (selectedForBatch.delete(oldName)) selectedForBatch.add(newName);
                     for (const [legacy, target] of Object.entries(legacyThemeNames)) if (target === oldName) legacyThemeNames[legacy] = newName;
+                    legacyThemeNames[oldName] = newName;
                     saveJSON(LEGACY_THEME_NAMES_KEY, legacyThemeNames);
+                    for (const [pending, target] of Object.entries(pendingPreviewRenames)) if (target === oldName) pendingPreviewRenames[pending] = newName;
 
                     // 1. 迁移 IndexedDB 预览图（含手动上传、粘贴与自动抓拍）
                     if (lastActive === oldName) lastActive = newName;
@@ -4384,7 +4406,7 @@ html[data-tm-opaque-panels="1"] body .swal2-popup {
                         delete usage[oldName];
                         saveJSON(STATS_KEY, usage);
                     }
-                    await renameThemePreviewImage(oldName, newName);
+                    await migrateThemePreviewSafely(oldName, newName);
 
                     // 2. 迁移收藏夹
                     if (favorites.includes(oldName)) {
@@ -4600,6 +4622,20 @@ html[data-tm-opaque-panels="1"] body .swal2-popup {
                 async function autoHealOrphanedPreviewsAndBindings(parsedThemes) {
                     if (!Array.isArray(parsedThemes) || parsedThemes.length === 0) return;
                     const existingSet = new Set(parsedThemes.map(t => t.value));
+                    for (const [oldName, newName] of Object.entries(pendingPreviewRenames)) {
+                        if (!existingSet.has(oldName) && existingSet.has(newName)) await migrateThemePreviewSafely(oldName, newName);
+                    }
+                    // 恢复旧版本被预览故障中断的关联；重放时不覆盖用户后来调整的分组。
+                    const characters = loadJSON(CHARACTER_THEME_BINDINGS_KEY, {});
+                    for (const [oldName, newName] of Object.entries(legacyThemeNames)) {
+                        if (existingSet.has(oldName) || !existingSet.has(newName)) continue;
+                        if (favorites.includes(oldName) || Object.hasOwn(themeBackgroundBindings, oldName)
+                            || Object.hasOwn(chatFontThemeOffsets, oldName) || Object.hasOwn(persistedPaletteSummaries, oldName)
+                            || Object.values(characters).includes(oldName)
+                            || dayNightProfiles.some(profile => profile.dayTheme === oldName || profile.nightTheme === oldName)) {
+                            await migrateThemeIdentity(oldName, newName);
+                        }
+                    }
 
                     // 构建“去标签基础名 -> 唯一现有主题”索引（若两个不同分类下有同名主题则不强行猜测，确保 100% 安全）
                     const baseCountMap = new Map();
@@ -4613,7 +4649,11 @@ html[data-tm-opaque-panels="1"] body .swal2-popup {
                     for (const [base, count] of baseCountMap.entries()) {
                         if (count !== 1) baseToUniqueTheme.delete(base);
                     }
-                    if (baseToUniqueTheme.size === 0) return;
+                    const orphanTarget = name => {
+                        const known = Object.hasOwn(pendingPreviewRenames, name) ? pendingPreviewRenames[name] : legacyThemeNames[name];
+                        if (known) return existingSet.has(known) ? known : null;
+                        return baseToUniqueTheme.get(stripThemeTagsBase(name).toLowerCase());
+                    };
 
                     // 1. 自愈因早期改文件夹/标签而失联的 IndexedDB 预览图
                     const orphanPreviews = [...themesWithPreviewImage].filter(k => !existingSet.has(k));
@@ -4624,10 +4664,11 @@ html[data-tm-opaque-panels="1"] body .swal2-popup {
                             if (b) orphanBaseCounts.set(b, (orphanBaseCounts.get(b) || 0) + 1);
                         });
                         for (const orphanKey of orphanPreviews) {
+                            if (Object.hasOwn(pendingPreviewRenames, orphanKey)) continue;
                             const b = stripThemeTagsBase(orphanKey).toLowerCase();
-                            const targetTheme = b && orphanBaseCounts.get(b) === 1 ? baseToUniqueTheme.get(b) : null;
+                            const targetTheme = Object.hasOwn(legacyThemeNames, orphanKey) || (b && orphanBaseCounts.get(b) === 1) ? orphanTarget(orphanKey) : null;
                             if (targetTheme && !themesWithPreviewImage.has(targetTheme)) {
-                                await renameThemePreviewImage(orphanKey, targetTheme);
+                                await migrateThemePreviewSafely(orphanKey, targetTheme);
                             }
                         }
                     }
@@ -4643,7 +4684,7 @@ html[data-tm-opaque-panels="1"] body .swal2-popup {
                         });
                         for (const orphanKey of orphanBgThemes) {
                             const b = stripThemeTagsBase(orphanKey).toLowerCase();
-                            const targetTheme = b && orphanBaseCounts.get(b) === 1 ? baseToUniqueTheme.get(b) : null;
+                            const targetTheme = Object.hasOwn(legacyThemeNames, orphanKey) || (b && orphanBaseCounts.get(b) === 1) ? orphanTarget(orphanKey) : null;
                             if (targetTheme && !Object.prototype.hasOwnProperty.call(themeBackgroundBindings, targetTheme)) {
                                 themeBackgroundBindings[targetTheme] = themeBackgroundBindings[orphanKey];
                                 delete themeBackgroundBindings[orphanKey];
@@ -4657,7 +4698,7 @@ html[data-tm-opaque-panels="1"] body .swal2-popup {
                     let favHealed = false;
                     const nextFavs = favorites.map(fav => {
                         if (existingSet.has(fav)) return fav;
-                        const target = baseToUniqueTheme.get(stripThemeTagsBase(fav).toLowerCase());
+                        const target = orphanTarget(fav);
                         if (target) {
                             favHealed = true;
                             return target;
@@ -4675,7 +4716,7 @@ html[data-tm-opaque-panels="1"] body .swal2-popup {
                     for (const chKey of Object.keys(charBindings)) {
                         const bound = charBindings[chKey];
                         if (bound && !existingSet.has(bound)) {
-                            const target = baseToUniqueTheme.get(stripThemeTagsBase(bound).toLowerCase());
+                            const target = orphanTarget(bound);
                             if (target) {
                                 charBindings[chKey] = target;
                                 charHealed = true;
@@ -4688,11 +4729,11 @@ html[data-tm-opaque-panels="1"] body .swal2-popup {
                     let dnHealed = false;
                     dayNightProfiles.forEach(p => {
                         if (p.dayTheme && !existingSet.has(p.dayTheme)) {
-                            const target = baseToUniqueTheme.get(stripThemeTagsBase(p.dayTheme).toLowerCase());
+                            const target = orphanTarget(p.dayTheme);
                             if (target) { p.dayTheme = target; dnHealed = true; }
                         }
                         if (p.nightTheme && !existingSet.has(p.nightTheme)) {
-                            const target = baseToUniqueTheme.get(stripThemeTagsBase(p.nightTheme).toLowerCase());
+                            const target = orphanTarget(p.nightTheme);
                             if (target) { p.nightTheme = target; dnHealed = true; }
                         }
                     });
@@ -7445,6 +7486,7 @@ html[data-tm-chat-font-lock="1"] body #chat .mes .mes_text span:not([class*="fa-
                 const settingsKeysToSync = [
                     THEME_FOLDER_MAP_KEY,
                     LEGACY_THEME_NAMES_KEY,
+                    PENDING_PREVIEW_RENAMES_KEY,
                     STATS_KEY, SORT_KEY, TOOLS_KEY, MOBILE_TOOLS_KEY, FAVORITES_ONLY_KEY, LIST_LAYOUT_KEY, WAND_ENTRY_KEY,
                     FAVORITES_KEY,
                     COLLAPSE_KEY,
@@ -7640,6 +7682,7 @@ html[data-tm-chat-font-lock="1"] body #chat .mes .mes_text span:not([class*="fa-
                         themeFolderMap = loadThemeFolderMap();
                         saveThemeFolders();
                         legacyThemeNames = loadLegacyThemeNames();
+                        pendingPreviewRenames = loadLegacyThemeNames(PENDING_PREVIEW_RENAMES_KEY);
                         usage = loadJSON(STATS_KEY, {});
                         sortMode = sortSelect.value = loadJSON(SORT_KEY, 'default');
                         favorites = loadJSON(FAVORITES_KEY, []);
