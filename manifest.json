@@ -2,8 +2,8 @@
   "name": "Theme Manager",
   "display_name": "美化批量管理器（懒人三改） · Luker",
   "author": "懒人三改",
-  "version": "1.0.1-luker.7",
-  "description": "Luker 适配版 v0.7，锚点操作菜单、原位排序、色系色块、截图优先识色、无痕分组与魔法棒独立管理窗口。",
+  "version": "1.0.1-luker.7.1",
+  "description": "Luker 适配版 v0.7.1，修复预览库故障中断主题关联迁移，保留失败预览的精确重试记录。",
   "requires": [],
   "js": "script.js",
   "css": "style.css"
