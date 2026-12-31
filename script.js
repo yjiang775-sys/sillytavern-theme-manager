@@ -7,7 +7,7 @@
         const saveAsButton = document.querySelector('#ui-preset-save-button');
 
         if (originalSelect && updateButton && saveAsButton && window.SillyTavern?.getContext && !document.querySelector('#theme-manager-panel')) {
-            console.log("美化批量管理器（懒人三改） v1.0.1 · Luker 0.5: 初始化...");
+            console.log("美化批量管理器（懒人三改） v1.0.1 · Luker 0.7: 初始化...");
             clearInterval(initInterval);
 
             try {
@@ -3981,7 +3981,7 @@ html[data-tm-opaque-panels="1"] body .swal2-popup {
                         </div>
                         <div class="tm-library-filters">
                             <div class="tm-library-segments" role="group" aria-label="收藏筛选"><button type="button" data-library-scope="all">全部 <span id="tm-all-count">0</span></button><button type="button" data-library-scope="favorites">收藏 <span id="tm-favorites-count">0</span></button></div>
-                            <button type="button" id="tm-groups-btn">分组 <i class="fa-solid fa-chevron-down" aria-hidden="true"></i></button>
+                            <button type="button" id="tm-groups-btn"><span>分组</span><i class="fa-solid fa-chevron-down" aria-hidden="true"></i></button>
                         </div>
                         <div id="tm-filter-controls" hidden>
                             <div id="tm-display-controls">
@@ -4050,6 +4050,14 @@ html[data-tm-opaque-panels="1"] body .swal2-popup {
                 const filterControls = managerPanel.querySelector('#tm-filter-controls');
                 const displayControls = managerPanel.querySelector('#tm-display-controls');
                 const listLayoutSelect = managerPanel.querySelector('#tm-list-layout');
+                const inlineSettings = document.createElement('div');
+                inlineSettings.id = 'tm-inline-settings';
+                inlineSettings.hidden = true;
+                inlineSettings.appendChild(displayControls);
+                managerPanel.querySelector('.theme-manager-actions').after(inlineSettings);
+                const filterButton = managerPanel.querySelector('#tm-filter-btn');
+                filterButton.setAttribute('aria-expanded', 'false');
+                filterButton.setAttribute('aria-controls', inlineSettings.id);
                 sortSelect.value = sortMode;
                 sortSelect.addEventListener('change', () => {
                     sortMode = sortSelect.value;
@@ -4141,6 +4149,7 @@ html[data-tm-opaque-panels="1"] body .swal2-popup {
                         });
                         await managerWindowTask;
                     } finally {
+                        closeFloatingMenu();
                         anchor.replaceWith(managerPanel);
                         managerPanel.classList.remove('tm-standalone');
                         setCollapsed(wasCollapsed, false);
@@ -4201,6 +4210,10 @@ html[data-tm-opaque-panels="1"] body .swal2-popup {
 
                 function updateRandomButton() {
                     const scopeName = randomCategory || '全部美化';
+                    const scopeButton = managerPanel.querySelector('#tm-random-scope-btn');
+                    scopeButton.title = '随机范围 · ' + scopeName;
+                    scopeButton.setAttribute('aria-label', scopeButton.title);
+                    scopeButton.classList.toggle('selected', Boolean(randomCategory));
                     randomBtn.title = `随机应用${scopeName}（点右侧箭头修改范围）`;
                     randomBtn.setAttribute('aria-label', randomBtn.title);
                     randomBtn.classList.toggle('category-filter-active', Boolean(randomCategory));
@@ -4233,31 +4246,17 @@ html[data-tm-opaque-panels="1"] body .swal2-popup {
                     toastr.info(`🎲 已随机切换至：${disp}`);
                 }
 
-                async function chooseRandomCategory() {
+                async function chooseRandomCategory(event) {
+                    await ensureThemeListInitialized();
                     const categories = getRandomThemeCategories();
-                    const picker = document.createElement('div');
-                    picker.className = 'random-category-picker';
-                    picker.innerHTML = '<h4>随机美化范围</h4><p>选择后，单击“随机”只会从该分类抽取；选择“全部美化”即可恢复全局随机。</p>';
-
-                    const select = document.createElement('select');
-                    select.className = 'text_pole';
-                    select.setAttribute('aria-label', '随机美化分类');
-                    const allOption = new Option('全部美化（全局随机）', '');
-                    select.add(allOption);
-                    categories.forEach(category => select.add(new Option(category, category)));
-                    select.value = categories.includes(randomCategory) ? randomCategory : '';
-                    picker.appendChild(select);
-
-                    const confirmed = await callGenericPopup(picker, POPUP_TYPE.CONFIRM, '', {
-                        okButton: '确定',
-                        cancelButton: '取消',
-                    });
-                    if (!confirmed) return;
-
-                    randomCategory = select.value;
+                    const values = ['', ...categories];
+                    const action = await choosePanelAction('随机美化范围', values.map((value, index) => ({
+                        action: String(index), label: value || '全部美化', icon: value ? 'folder' : 'shuffle', selected: randomCategory === value,
+                    })), '只影响随机切换，不改变主题库筛选', event?.currentTarget || managerPanel.querySelector('#tm-random-scope-btn'));
+                    if (action === '') return;
+                    randomCategory = values[Number(action)] || '';
                     saveJSON(RANDOM_CATEGORY_KEY, randomCategory);
                     updateRandomButton();
-                    toastr.success(randomCategory ? `随机范围已设为「${randomCategory}」。` : '随机范围已设为全部美化。');
                 }
 
                 function normalizeDayNightProfiles(value) {
@@ -5070,6 +5069,7 @@ html[data-tm-opaque-panels="1"] body .swal2-popup {
                 installNativeBackgroundBulkDelete();
 
                 function setCollapsed(isCollapsed, persist = true) {
+                    if (isCollapsed) closeFloatingMenu();
                     content.hidden = isCollapsed;
                     managerPanel.querySelector('#tm-panel-toggle').setAttribute('aria-expanded', String(!isCollapsed));
                     toggleIcon.classList.toggle('collapsed', isCollapsed);
@@ -5201,38 +5201,15 @@ html[data-tm-opaque-panels="1"] body .swal2-popup {
                     await buildThemeUI();
                 }
 
-                async function openBoundBgActionDialog(targetThemeName) {
+                async function openBoundBgActionDialog(targetThemeName, trigger) {
                     const boundBg = themeBackgroundBindings[targetThemeName];
-                    if (!boundBg) {
-                        startBackgroundBindingForTheme(targetThemeName);
-                        return;
-                    }
-                    const display = targetThemeName.replace(/\[.*?\]/g, '').trim() || targetThemeName;
-                    const box = document.createElement('div');
-                    box.className = 'tm-preview-settings-dialog';
-                    box.innerHTML = `
-                        <h4>🔗 背景图绑定 · ${escapeHtml(display)}</h4>
-                        <div class="tm-preview-stats-box">当前已绑定背景图：<b>${escapeHtml(boundBg)}</b></div>
-                        <div class="tm-preview-btn-row">
-                            <button type="button" class="menu_button" id="tm-change-bound-bg-btn">🖼️ 更换绑定背景</button>
-                            <button type="button" class="menu_button day-night-delete-profile" id="tm-remove-bound-bg-btn">🚫 解除当前绑定</button>
-                        </div>
-                    `;
-                    let chosenAction = '';
-                    box.querySelector('#tm-change-bound-bg-btn').addEventListener('click', () => {
-                        chosenAction = 'change';
-                        closePanelDialog(box);
-                    });
-                    box.querySelector('#tm-remove-bound-bg-btn').addEventListener('click', () => {
-                        chosenAction = 'unbind';
-                        closePanelDialog(box);
-                    });
-                    await callGenericPopup(box, POPUP_TYPE.DISPLAY, null, { okButton: '关闭' });
-                    if (chosenAction === 'change') {
-                        startBackgroundBindingForTheme(targetThemeName);
-                    } else if (chosenAction === 'unbind') {
-                        await unbindBackgroundForTheme(targetThemeName);
-                    }
+                    if (!boundBg) { startBackgroundBindingForTheme(targetThemeName); return; }
+                    const action = await choosePanelAction('背景图绑定', [
+                        { action: 'change', label: '更换绑定背景', icon: 'image' },
+                        { action: 'unbind', label: '解除当前绑定', icon: 'link-slash', danger: true },
+                    ], '当前背景 · ' + boundBg, trigger);
+                    if (action === 'change') startBackgroundBindingForTheme(targetThemeName);
+                    else if (action === 'unbind') await unbindBackgroundForTheme(targetThemeName);
                 }
 
                 // ===================== 三改新增：移动端防误触切主题护盾 + 单主题/批量可视化「移动到分类文件夹」 =====================
@@ -6065,43 +6042,184 @@ html[data-tm-chat-font-lock="1"] body #chat .mes .mes_text span:not([class*="fa-
                     box.closest('dialog')?.querySelector('.popup-button-ok')?.click();
                 }
 
-                async function choosePanelAction(title, entries, details = '') {
-                    const trigger = document.activeElement;
+                // 简单菜单共享一个浮层。挂在当前 dialog 内，兼容宿主的模态焦点范围。
+                const floatingMenu = document.createElement('div');
+                floatingMenu.id = 'tm-floating-menu';
+                floatingMenu.className = 'tm-sheet tm-popover';
+                floatingMenu.setAttribute('popover', 'manual');
+                floatingMenu.tabIndex = -1;
+                let floatingState = null;
+                let floatingFrame = 0;
+                let swallowOutsideClick = false;
+
+                function positionFloatingMenu() {
+                    floatingFrame = 0;
+                    if (!floatingState) return;
+                    const anchor = floatingState.trigger;
+                    if (!anchor?.isConnected) { closeFloatingMenu(); return; }
+                    const viewport = window.visualViewport;
+                    const left = viewport?.offsetLeft || 0, top = viewport?.offsetTop || 0;
+                    const width = viewport?.width || window.innerWidth, height = viewport?.height || window.innerHeight;
+                    const edge = 8, gap = 6;
+                    floatingMenu.style.maxWidth = Math.max(0, width - edge * 2) + 'px';
+                    floatingMenu.style.maxHeight = Math.max(0, height - edge * 2) + 'px';
+                    const rect = anchor.getBoundingClientRect();
+                    const menu = floatingMenu.getBoundingClientRect();
+                    let x = rect.right - menu.width;
+                    const below = top + height - rect.bottom - gap - edge;
+                    const above = rect.top - top - gap - edge;
+                    let y = rect.bottom + gap;
+                    if (menu.height > below) {
+                        y = rect.top - gap - menu.height;
+                        // 两侧空间都不足时，优先侧移并利用完整视口高度。
+                        if (menu.height > above) {
+                            if (rect.left - left > menu.width + gap + edge || left + width - rect.right > menu.width + gap + edge) {
+                                x = rect.left - left > menu.width + gap + edge ? rect.left - gap - menu.width : rect.right + gap;
+                                y = rect.top;
+                            } else if (below >= above) {
+                                y = rect.bottom + gap;
+                            }
+                        }
+                    }
+                    floatingMenu.style.left = Math.round(Math.min(Math.max(left + edge, x), left + width - menu.width - edge)) + 'px';
+                    floatingMenu.style.top = Math.round(Math.min(Math.max(top + edge, y), top + height - menu.height - edge)) + 'px';
+                }
+
+                function scheduleFloatingPosition(event) {
+                    if (event?.target instanceof Node && floatingMenu.contains(event.target)) return;
+                    if (floatingState && !floatingFrame) floatingFrame = requestAnimationFrame(positionFloatingMenu);
+                }
+
+                function closeFloatingMenu(value = '', restoreFocus = true) {
+                    if (!floatingState) return;
+                    const state = floatingState;
+                    floatingState = null;
+                    cancelAnimationFrame(floatingFrame);
+                    floatingFrame = 0;
+                    if (typeof floatingMenu.hidePopover === 'function' && floatingMenu.matches(':popover-open')) floatingMenu.hidePopover();
+                    floatingMenu.hidden = true;
+                    state.owner?.removeEventListener('close', state.onOwnerClose);
+                    state.cleanup?.();
+                    floatingMenu.replaceChildren();
+                    state.trigger?.setAttribute('aria-expanded', 'false');
+                    if (restoreFocus && state.trigger?.isConnected) state.trigger.focus({ preventScroll: true });
+                    armUiActionCooldown(260);
+                    state.resolve(value);
+                }
+
+                function showFloatingMenu(box, trigger, cleanup) {
+                    trigger = trigger instanceof HTMLElement ? trigger : previewSettingsBtn;
+                    const sameTrigger = floatingState?.trigger === trigger;
+                    closeFloatingMenu('', false);
+                    if (sameTrigger) { cleanup?.(); return Promise.resolve(''); }
+                    const owner = trigger.closest('dialog[open]');
+                    (owner || managerPanel).appendChild(floatingMenu);
+                    floatingMenu.hidden = false;
+                    floatingMenu.replaceChildren(box);
+                    floatingMenu.dataset.type = box.dataset.type || 'actions';
+                    floatingMenu.setAttribute('role', 'dialog');
+                    floatingMenu.setAttribute('aria-label', box.querySelector('h4')?.textContent || '主题操作');
+                    trigger.setAttribute('aria-controls', floatingMenu.id);
+                    trigger.setAttribute('aria-haspopup', 'dialog');
+                    trigger.setAttribute('aria-expanded', 'true');
+                    const task = new Promise(resolve => {
+                        floatingState = { trigger, cleanup, resolve, owner, onOwnerClose: () => closeFloatingMenu('', false) };
+                    });
+                    owner?.addEventListener('close', floatingState.onOwnerClose);
+                    if (typeof floatingMenu.showPopover === 'function') floatingMenu.showPopover();
+                    positionFloatingMenu();
+                    floatingMenu.focus({ preventScroll: true });
+                    return task;
+                }
+
+                document.addEventListener('pointerdown', event => {
+                    swallowOutsideClick = false;
+                    if (!floatingState || floatingMenu.contains(event.target) || floatingState.trigger.contains(event.target)) return;
+                    swallowOutsideClick = true;
+                    event.preventDefault();
+                    event.stopImmediatePropagation();
+                    closeFloatingMenu();
+                }, true);
+                document.addEventListener('pointerup', event => {
+                    if (swallowOutsideClick) { event.preventDefault(); event.stopImmediatePropagation(); }
+                }, true);
+                document.addEventListener('click', event => {
+                    if (swallowOutsideClick) {
+                        swallowOutsideClick = false;
+                        event.preventDefault(); event.stopImmediatePropagation();
+                    } else if (floatingState && !floatingMenu.contains(event.target) && !floatingState.trigger.contains(event.target)) {
+                        event.preventDefault(); event.stopImmediatePropagation(); closeFloatingMenu();
+                    }
+                }, true);
+                document.addEventListener('keydown', event => {
+                    if (!floatingState) return;
+                    if (event.key === 'Escape') {
+                        event.preventDefault(); event.stopImmediatePropagation(); closeFloatingMenu();
+                    } else if (event.key === 'Tab') {
+                        const controls = [...floatingMenu.querySelectorAll('button:not(:disabled), input:not(:disabled), select:not(:disabled)')].filter(element => element.getClientRects().length);
+                        const index = controls.indexOf(document.activeElement);
+                        if ((event.shiftKey && index <= 0) || (!event.shiftKey && index === controls.length - 1)) closeFloatingMenu();
+                    } else if (['ArrowDown', 'ArrowUp', 'Home', 'End'].includes(event.key) && !event.target.matches('input:not([type="checkbox"]), select')) {
+                        const buttons = [...floatingMenu.querySelectorAll('button:not(:disabled), input[type="checkbox"]:not(:disabled)')].filter(button => button.getClientRects().length);
+                        if (!buttons.length) return;
+                        event.preventDefault();
+                        const index = buttons.indexOf(document.activeElement);
+                        const next = event.key === 'Home' ? 0 : event.key === 'End' ? buttons.length - 1 : (index + (event.key === 'ArrowUp' ? -1 : 1) + buttons.length) % buttons.length;
+                        buttons[next].focus({ preventScroll: true });
+                    }
+                }, true);
+                window.addEventListener('resize', scheduleFloatingPosition, { passive: true });
+                document.addEventListener('scroll', scheduleFloatingPosition, { capture: true, passive: true });
+                window.visualViewport?.addEventListener('resize', scheduleFloatingPosition, { passive: true });
+                window.visualViewport?.addEventListener('scroll', scheduleFloatingPosition, { passive: true });
+
+                async function choosePanelAction(title, entries, details = '', trigger = document.activeElement, themeName = '') {
                     const box = document.createElement('div');
-                    box.className = 'tm-sheet tm-action-sheet';
+                    box.className = 'tm-action-sheet';
                     const heading = document.createElement('h4');
                     heading.textContent = title;
                     const description = document.createElement('p');
                     description.className = 'tm-sheet-description';
                     description.textContent = details;
                     description.hidden = !details;
-                    box.append(heading, description);
-                    let chosen = '';
-                    entries.forEach(({ action, label, icon, danger = false }) => {
+                    const summary = document.createElement('div');
+                    summary.className = 'tm-menu-summary';
+                    const text = document.createElement('div');
+                    text.append(heading, description);
+                    if (themeName) {
+                        const thumb = document.createElement('div');
+                        thumb.className = 'tm-menu-thumbnail';
+                        thumb.setAttribute('aria-hidden', 'true');
+                        // 复用已渲染缩略图，不为打开菜单读取整套主题或重建列表。
+                        const row = [...contentWrapper.querySelectorAll('.theme-item')].find(item => item.dataset.value === themeName);
+                        const source = row?.querySelector('.theme-gallery-thumbnail, .tm-mini-preview') || (getCurrentActiveThemeName() === themeName ? managerPanel.querySelector('#tm-current-thumbnail') : null);
+                        if (source) thumb.appendChild(source.cloneNode(true));
+                        else thumb.innerHTML = '<i class="fa-solid fa-palette" aria-hidden="true"></i>';
+                        summary.appendChild(thumb);
+                    }
+                    summary.appendChild(text);
+                    box.appendChild(summary);
+                    entries.forEach(({ action, label, icon, danger = false, selected = false }) => {
                         const button = document.createElement('button');
                         button.type = 'button';
                         button.className = 'tm-sheet-action' + (danger ? ' tm-danger-action' : '');
                         button.dataset.menuAction = action;
-                        button.innerHTML = `<i class="fa-solid fa-${icon}" aria-hidden="true"></i><span>${escapeHtml(label)}</span>`;
-                        button.addEventListener('click', () => { chosen = action; closePanelDialog(box); });
+                        if (selected) button.setAttribute('aria-pressed', 'true');
+                        button.innerHTML = '<i class="fa-solid fa-' + icon + '" aria-hidden="true"></i><span>' + escapeHtml(label) + '</span>' + (selected ? '<i class="fa-solid fa-check" aria-hidden="true"></i>' : '');
+                        button.addEventListener('click', () => closeFloatingMenu(action));
                         box.appendChild(button);
                     });
-                    try {
-                        await callGenericPopup(box, POPUP_TYPE.DISPLAY, null, { okButton: '取消' });
-                    } finally {
-                        armUiActionCooldown(420);
-                        if (trigger?.isConnected) trigger.focus({ preventScroll: true });
-                    }
-                    return chosen;
+                    return showFloatingMenu(box, trigger);
                 }
 
-                async function openThemeActions(themeName) {
+                async function openThemeActions(themeName, trigger) {
                     await ensureThemeListInitialized();
                     const theme = allParsedThemes.find(theme => theme.value === themeName);
                     if (!theme) { toastr.info('请先选择一个主题。'); return; }
+                    const showFavorite = trigger?.id !== 'tm-current-more-btn' && !trigger?.closest('.theme-gallery-card');
                     const entries = [
-                        { action: 'favorite', label: favorites.includes(themeName) ? '取消收藏' : '收藏主题', icon: 'star' },
-                        { action: 'preview', label: themesWithPreviewImage.has(themeName) ? '查看 / 重拍 / 更换预览图' : '抓拍 / 粘贴 / 上传预览图', icon: 'camera' },
+                        ...(showFavorite ? [{ action: 'favorite', label: favorites.includes(themeName) ? '取消收藏' : '收藏主题', icon: 'star' }] : []),
+                        { action: 'preview', label: '管理预览图', icon: 'image' },
                         { action: 'background', label: themeBackgroundBindings[themeName] ? '更换或解绑背景' : '绑定背景图', icon: 'link' },
                         ...(!theme.builtin ? [
                             { action: 'move', label: '移动到分组', icon: 'folder-open' },
@@ -6109,72 +6227,78 @@ html[data-tm-chat-font-lock="1"] body #chat .mes .mes_text span:not([class*="fa-
                             { action: 'delete', label: '删除主题', icon: 'trash-can', danger: true },
                         ] : []),
                     ];
-                    const details = `${theme.tags.join(' · ')} · 使用 ${usageCount(themeName)} 次${theme.builtin ? ' · 内置只读主题' : ''}`;
-                    const action = await choosePanelAction(themeName, entries, details);
-                    if (action) await performThemeAction(themeName, action);
+                    const details = [...theme.tags, '使用 ' + usageCount(themeName) + ' 次', ...(theme.builtin ? ['内置只读主题'] : [])].join(' · ');
+                    const action = await choosePanelAction(theme.display || themeName, entries, details, trigger, themeName);
+                    if (action) await performThemeAction(themeName, action, trigger);
                 }
 
-                async function openLibraryDialog(groups = false) {
+                async function openLibraryDialog(groups = false, trigger = managerPanel.querySelector('#tm-groups-btn')) {
+                    if (!groups) {
+                        closeFloatingMenu();
+                        inlineSettings.hidden = !inlineSettings.hidden;
+                        filterButton.setAttribute('aria-expanded', String(!inlineSettings.hidden));
+                        filterButton.classList.toggle('expanded', !inlineSettings.hidden);
+                        return;
+                    }
                     await ensureThemeListInitialized();
+                    // 重复点击触发按钮只关闭，避免新旧分组控件的归位顺序冲突。
+                    if (floatingState?.trigger === trigger) { closeFloatingMenu(); return; }
+                    closeFloatingMenu('', false);
                     const box = document.createElement('div');
-                    box.className = 'tm-sheet tm-library-sheet';
-                    box.innerHTML = `<h4>${groups ? '选择分组与色系' : '排序与显示'}</h4>`;
-                    const controls = groups ? groupModeBar : displayControls;
-                    box.appendChild(controls);
-                    let nextAction = '';
-                    if (groups) {
-                        const input = document.createElement('input');
-                        input.type = 'search';
-                        input.className = 'tm-sheet-search text_pole';
-                        input.placeholder = '搜索分组';
-                        input.setAttribute('aria-label', '搜索分组');
-                        const hint = document.createElement('p');
-                        hint.className = 'tm-sheet-description';
-                        hint.textContent = '数量：当前搜索与收藏范围内 / 全库。选择“全部”可清除分组筛选。';
-                        const options = document.createElement('div');
-                        options.className = 'tm-group-options';
-                        const manage = document.createElement('button');
-                        manage.type = 'button';
-                        manage.className = 'tm-sheet-action';
-                        manage.textContent = '管理分组 / 选择文件夹';
-                        manage.addEventListener('click', () => { nextAction = 'manage'; closePanelDialog(box); });
-                        box.append(input, hint, options, manage);
-                        refreshGroupPicker = (data = getThemePageData()) => {
-                            options.replaceChildren();
-                            const query = input.value.trim().toLowerCase();
-                            data.availableCategories.filter(category => category.label.toLowerCase().includes(query)).forEach(category => {
-                                const button = document.createElement('button');
-                                button.type = 'button';
-                                button.className = 'tm-sheet-action';
-                                button.dataset.groupFilter = category.value;
-                                button.setAttribute('aria-pressed', String(category.value === data.effectiveFilter));
-                                button.innerHTML = `${category.dot ? `<span class="tm-color-dot" style="background:${escapeHtml(category.dot)}"></span>` : ''}<span>${escapeHtml(category.label)}</span><small>${category.count} / ${category.total}</small><span aria-hidden="true">${category.value === data.effectiveFilter ? '✓' : ''}</span>`;
-                                button.addEventListener('click', () => {
-                                    if (themeGroupMode === 'color') {
-                                        galleryColorFilter = category.value;
-                                        saveJSON(THEME_GALLERY_COLOR_FILTER_KEY, galleryColorFilter);
-                                    } else {
-                                        galleryCategoryFilter = category.value;
-                                        saveJSON(THEME_GALLERY_FILTER_KEY, galleryCategoryFilter);
-                                    }
-                                    galleryPage = 1;
-                                    nextAction = 'filter';
-                                    closePanelDialog(box);
-                                });
-                                options.appendChild(button);
+                    box.className = 'tm-library-sheet';
+                    box.dataset.type = 'groups';
+                    box.innerHTML = '<h4>分组与色系</h4>';
+                    box.appendChild(groupModeBar);
+                    const input = document.createElement('input');
+                    input.type = 'search';
+                    input.className = 'tm-sheet-search text_pole';
+                    input.placeholder = '搜索分组';
+                    input.setAttribute('aria-label', '搜索分组');
+                    const hint = document.createElement('p');
+                    hint.className = 'tm-sheet-description';
+                    hint.textContent = '数量为当前范围 / 全库';
+                    const options = document.createElement('div');
+                    options.className = 'tm-group-options';
+                    const manage = document.createElement('button');
+                    manage.type = 'button';
+                    manage.className = 'tm-sheet-action tm-manage-groups';
+                    manage.innerHTML = '<i class="fa-solid fa-folder-tree" aria-hidden="true"></i><span>管理分组 / 选择文件夹</span><span aria-hidden="true">›</span>';
+                    manage.addEventListener('click', () => closeFloatingMenu('manage'));
+                    box.append(input, hint, options, manage);
+                    refreshGroupPicker = (data = getThemePageData()) => {
+                        options.replaceChildren();
+                        options.classList.toggle('tm-color-options', themeGroupMode === 'color');
+                        input.placeholder = themeGroupMode === 'color' ? '搜索色系' : '搜索分组';
+                        const query = input.value.trim().toLowerCase();
+                        data.availableCategories.filter(category => category.label.toLowerCase().includes(query)).forEach(category => {
+                            const button = document.createElement('button');
+                            button.type = 'button';
+                            button.className = 'tm-sheet-action';
+                            button.dataset.groupFilter = category.value;
+                            button.setAttribute('aria-pressed', String(category.value === data.effectiveFilter));
+                            button.innerHTML = (category.dot ? '<span class="tm-color-dot" style="background:' + escapeHtml(category.dot) + '"></span>' : '') + '<span class="tm-group-label">' + escapeHtml(category.label) + '</span><small>' + category.count + ' / ' + category.total + '</small><span class="tm-option-check" aria-hidden="true">' + (category.value === data.effectiveFilter ? '✓' : '') + '</span>';
+                            button.addEventListener('click', () => {
+                                if (themeGroupMode === 'color') {
+                                    galleryColorFilter = category.value;
+                                    saveJSON(THEME_GALLERY_COLOR_FILTER_KEY, galleryColorFilter);
+                                } else {
+                                    galleryCategoryFilter = category.value;
+                                    saveJSON(THEME_GALLERY_FILTER_KEY, galleryCategoryFilter);
+                                }
+                                galleryPage = 1;
+                                closeFloatingMenu('filter');
                             });
-                            if (!options.children.length) options.textContent = '没有匹配的分组。';
-                        };
-                        input.addEventListener('input', () => refreshGroupPicker?.());
-                        refreshGroupPicker();
-                    }
-                    try {
-                        await callGenericPopup(box, POPUP_TYPE.DISPLAY, null, { okButton: '完成' });
-                    } finally {
+                            options.appendChild(button);
+                        });
+                        if (!options.children.length) options.textContent = '没有匹配的分组。';
+                        scheduleFloatingPosition();
+                    };
+                    input.addEventListener('input', () => refreshGroupPicker?.());
+                    refreshGroupPicker();
+                    const nextAction = await showFloatingMenu(box, trigger, () => {
                         refreshGroupPicker = null;
-                        filterControls.appendChild(controls);
-                        armUiActionCooldown(420);
-                    }
+                        filterControls.appendChild(groupModeBar);
+                    });
                     if (nextAction === 'manage') await openFolderManager();
                     else if (nextAction === 'filter') await redrawThemePage(true);
                 }
@@ -6186,7 +6310,6 @@ html[data-tm-chat-font-lock="1"] body #chat .mes .mes_text span:not([class*="fa-
                     box.innerHTML = '<h4>分组管理</h4><p class="tm-sheet-description">文件夹操作覆盖该分组全部页面的主题。进入批量模式后可勾选多个文件夹；主题选择与文件夹选择分别计数。</p><input class="tm-sheet-search text_pole" type="search" aria-label="搜索要管理的分组" placeholder="搜索分组"><div class="tm-folder-options"></div>';
                     const input = box.querySelector('input');
                     const options = box.querySelector('.tm-folder-options');
-                    let folderAction = null;
                     const render = () => {
                         options.replaceChildren();
                         gallerySortedCategories.filter(category => !['未分类', '⭐ 收藏夹'].includes(category) && category.toLowerCase().includes(input.value.trim().toLowerCase())).forEach(category => {
@@ -6213,7 +6336,13 @@ html[data-tm-chat-font-lock="1"] body #chat .mes .mes_text span:not([class*="fa-
                             more.className = 'tm-icon-button';
                             more.textContent = '⋯';
                             more.setAttribute('aria-label', '管理分组 ' + category);
-                            more.addEventListener('click', () => { folderAction = category; closePanelDialog(box); });
+                            more.addEventListener('click', async () => {
+                                const action = await choosePanelAction(category, [
+                                    { action: 'rename', label: '重命名分组', icon: 'pen' },
+                                    { action: 'dissolve', label: '解散分组（保留主题）', icon: 'folder-minus', danger: true },
+                                ], '', more);
+                                if (action) { await performFolderAction(category, action); render(); }
+                            });
                             row.append(label, more);
                             options.appendChild(row);
                         });
@@ -6223,13 +6352,6 @@ html[data-tm-chat-font-lock="1"] body #chat .mes .mes_text span:not([class*="fa-
                     render();
                     await callGenericPopup(box, POPUP_TYPE.DISPLAY, null, { okButton: '完成' });
                     armUiActionCooldown(420);
-                    if (folderAction) {
-                        const action = await choosePanelAction(folderAction, [
-                            { action: 'rename', label: '重命名分组', icon: 'pen' },
-                            { action: 'dissolve', label: '解散分组（保留主题）', icon: 'folder-minus', danger: true },
-                        ]);
-                        if (action) await performFolderAction(folderAction, action);
-                    }
                 }
 
                 function updateSelectionUI() {
@@ -6379,7 +6501,8 @@ html[data-tm-chat-font-lock="1"] body #chat .mes .mes_text span:not([class*="fa-
                     });
                     const category = data.availableCategories.find(item => item.value === data.effectiveFilter);
                     const groupsButton = managerPanel.querySelector('#tm-groups-btn');
-                    groupsButton.textContent = (data.effectiveFilter === '__all__' ? (themeGroupMode === 'color' ? '色系' : '分组') : category.label) + ' ⌄';
+                    groupsButton.querySelector('span').textContent = data.effectiveFilter === '__all__' ? (themeGroupMode === 'color' ? '色系' : '分组') : category.label;
+                    groupsButton.classList.toggle('selected', data.effectiveFilter !== '__all__');
                     groupsButton.title = category.label + '（选择分组或色系）';
                     managerPanel.querySelector('#tm-filter-btn').classList.toggle('selected', sortMode !== 'default' || listLayout === 'grouped');
                     refreshGroupPicker?.(data);
@@ -6953,10 +7076,10 @@ html[data-tm-chat-font-lock="1"] body #chat .mes .mes_text span:not([class*="fa-
                     }
                     const displayName = themeName.replace(/\[.*?\]/g, '').trim() || themeName;
                     const popupContent = document.createElement('div');
-                    popupContent.className = 'tm-preview-dialog';
+                    popupContent.className = 'tm-preview-dialog tm-sheet';
 
                     const heading = document.createElement('h4');
-                    heading.textContent = `🖼️ 预览图 · ${displayName} (v1.0.1 · Luker 0.4)`;
+                    heading.textContent = '管理预览图 · ' + displayName;
                     const stage = document.createElement('div');
                     stage.className = 'tm-preview-stage';
                     const statusHint = document.createElement('p');
@@ -6971,18 +7094,18 @@ html[data-tm-chat-font-lock="1"] body #chat .mes .mes_text span:not([class*="fa-
                     const pasteBtn = document.createElement('button');
                     pasteBtn.type = 'button';
                     pasteBtn.className = 'menu_button';
-                    pasteBtn.textContent = '📋 粘贴截图';
+                    pasteBtn.innerHTML = '<i class="fa-solid fa-paste" aria-hidden="true"></i> 粘贴截图';
                     pasteBtn.title = '从系统剪贴板直接粘贴截图（也可以直接按 Ctrl+V）';
 
                     const uploadBtn = document.createElement('button');
                     uploadBtn.type = 'button';
                     uploadBtn.className = 'menu_button';
-                    uploadBtn.textContent = '🖼️ 上传本地图';
+                    uploadBtn.innerHTML = '<i class="fa-solid fa-image" aria-hidden="true"></i> 上传本地图';
 
                     const deleteImgBtn = document.createElement('button');
                     deleteImgBtn.type = 'button';
                     deleteImgBtn.className = 'menu_button day-night-delete-profile';
-                    deleteImgBtn.textContent = '🗑️ 删除预览图';
+                    deleteImgBtn.innerHTML = '<i class="fa-solid fa-trash-can" aria-hidden="true"></i> 删除预览图';
 
                     btnRow.append(captureBtn, pasteBtn, uploadBtn, deleteImgBtn);
                     popupContent.append(heading, stage, btnRow, statusHint);
@@ -6998,7 +7121,7 @@ html[data-tm-chat-font-lock="1"] body #chat .mes .mes_text span:not([class*="fa-
                     const renderDialogState = async () => {
                         revokeStageUrl();
                         const isActiveNow = getCurrentActiveThemeName() === themeName;
-                        captureBtn.textContent = isActiveNow ? '📸 抓拍当前画面' : '⚡ 切换并抓拍';
+                        captureBtn.innerHTML = '<i class="fa-solid fa-camera" aria-hidden="true"></i> ' + (isActiveNow ? '抓拍当前画面' : '切换并抓拍');
                         captureBtn.title = isActiveNow
                             ? '立即将当前酒馆界面抓拍为该主题的轻量缩略图（约 10KB）'
                             : '先切换到该主题，再自动抓拍当前界面作为预览图';
@@ -7122,94 +7245,83 @@ html[data-tm-chat-font-lock="1"] body #chat .mes .mes_text span:not([class*="fa-
                     }
                 }
 
-                async function openPreviewSettingsDialog() {
+                async function openPluginSettings(trigger) {
+                    const box = document.createElement('div');
+                    box.className = 'tm-settings-menu';
+                    box.dataset.type = 'settings';
+                    box.innerHTML = '<h4>插件设置</h4>';
+                    const addToggle = (id, label, checked, update) => {
+                        const row = document.createElement('label');
+                        row.className = 'tm-setting-row';
+                        const text = document.createElement('span');
+                        text.textContent = label;
+                        const input = document.createElement('input');
+                        input.type = 'checkbox'; input.id = id; input.checked = checked;
+                        input.addEventListener('change', () => update(input.checked));
+                        row.append(text, input); box.appendChild(row);
+                    };
+                    addToggle('tm-wand-entry-toggle', '魔法棒快捷入口', wandEntryEnabled, value => {
+                        wandEntryEnabled = value; saveJSON(WAND_ENTRY_KEY, value); syncWandEntry();
+                    });
+                    addToggle('tm-auto-capture-checkbox', '使用后自动抓拍', autoCapturePreview, value => {
+                        autoCapturePreview = value; saveJSON(AUTO_CAPTURE_PREVIEW_KEY, value); updateCurrentThemeBar();
+                        if (value) scheduleAutoCaptureForActiveTheme(getCurrentActiveThemeName(), 800);
+                    });
+                    addToggle('tm-opaque-shield-toggle', '界面防透底', opaquePanelsEnabled, value => {
+                        opaquePanelsEnabled = value; saveJSON(OPAQUE_PANELS_KEY, value); injectAndSyncOpaquePanelShield(value);
+                    });
+                    [['font', 'font', '聊天正文字号与补偿'], ['preview', 'images', '预览管理'], ['data', 'database', '数据管理']].forEach(([action, icon, label]) => {
+                        const button = document.createElement('button');
+                        button.type = 'button'; button.className = 'tm-sheet-action'; button.dataset.settingsAction = action;
+                        button.innerHTML = '<i class="fa-solid fa-' + icon + '" aria-hidden="true"></i><span>' + label + '</span><span aria-hidden="true">›</span>';
+                        button.addEventListener('click', () => closeFloatingMenu(action));
+                        box.appendChild(button);
+                    });
+                    const action = await showFloatingMenu(box, trigger);
+                    if (action === 'font') await openChatFontLockDialog();
+                    else if (action) await openPreviewSettingsDialog(action);
+                }
+
+                async function openPreviewSettingsDialog(section = 'preview') {
                     const popupContent = document.createElement('div');
                     popupContent.className = 'tm-preview-settings-dialog tm-sheet';
+                    if (section === 'data') {
+                        popupContent.innerHTML = `
+                            <h4>数据管理</h4>
+                            <div class="tm-preview-btn-row">
+                                <button type="button" class="menu_button" id="batch-import-btn"><i class="fa-solid fa-folder-open" aria-hidden="true"></i> 批量导入主题</button>
+                                <button type="button" class="menu_button" id="tm-import-settings-btn"><i class="fa-solid fa-file-import" aria-hidden="true"></i> 导入配置</button>
+                                <button type="button" class="menu_button" id="tm-export-settings-btn"><i class="fa-solid fa-file-export" aria-hidden="true"></i> 导出配置</button>
+                            </div>
+                            <p class="tm-preview-hint">配置备份包含收藏、分组、绑定、使用次数、导入记录和预览图，不包含主题文件。</p>`;
+                        popupContent.querySelector('#batch-import-btn').onclick = () => fileInput.click();
+                        popupContent.querySelector('#tm-export-settings-btn').onclick = exportSettings;
+                        popupContent.querySelector('#tm-import-settings-btn').onclick = () => settingsFileInput.click();
+                        await callGenericPopup(popupContent, POPUP_TYPE.DISPLAY, null, { wide: true });
+                        return;
+                    }
                     popupContent.innerHTML = `
-                        <h4>插件设置</h4>
-                        <section class="tm-settings-section"><h5>快捷入口</h5>
-                            <label class="tm-setting-row">魔法棒菜单显示主题美化<input type="checkbox" id="tm-wand-entry-toggle"></label>
-                        </section>
-                        <section class="tm-settings-section"><h5>阅读体验</h5>
-                            <button type="button" class="tm-sheet-action" id="tm-font-lock-btn"><i class="fa-solid fa-font" aria-hidden="true"></i><span>聊天正文字号与补偿<small>${chatFontLockEnabled ? `已开启 · ${chatFontBasePx}px · 行距 ${chatFontLineHeight.toFixed(2)}` : '已关闭'} · 含每套主题微调</small></span><span aria-hidden="true">›</span></button>
-                            <label class="tm-setting-row">界面防透底<input type="checkbox" id="tm-opaque-shield-toggle"></label>
-                            <p class="tm-preview-hint">字号锁定仅作用于聊天消息正文，不修改输入框或菜单。</p>
-                        </section>
-                        <section class="tm-settings-section"><h5>预览管理</h5>
-                        <div class="day-night-profile-heading">
-                            <label class="day-night-auto-toggle" title="切换到没有预览图的主题时，自动生成约 10KB 的本地缩略图">
-                                <span>自动抓拍</span>
-                                <input type="checkbox" id="tm-auto-capture-checkbox" aria-label="开启使用后自动抓拍预览图">
-                                <span class="day-night-toggle-track" aria-hidden="true"></span>
-                            </label>
-                        </div>
+                        <h4>预览管理</h4>
                         <div class="tm-preview-stats-box" id="tm-preview-stats-box">正在统计本地预览图缓存...</div>
                         <div class="tm-preview-btn-row">
                             <button type="button" class="menu_button" id="tm-sync-palettes-btn" title="手动刷新所有未抓拍旧主题的离线真实配色摘要"><i class="fa-solid fa-palette" aria-hidden="true"></i> 同步旧主题配色</button>
                             <button type="button" class="menu_button day-night-delete-profile" id="tm-clear-previews-btn"><i class="fa-solid fa-broom" aria-hidden="true"></i> 清空所有预览图</button>
-                        </div>
-                        </section>
-                        <section class="tm-settings-section"><h5>数据管理</h5>
-                        <div class="tm-preview-btn-row">
-                            <button type="button" class="menu_button" id="batch-import-btn"><i class="fa-solid fa-folder-open" aria-hidden="true"></i> 批量导入主题</button>
-                            <button type="button" class="menu_button" id="tm-import-settings-btn"><i class="fa-solid fa-file-import" aria-hidden="true"></i> 导入配置</button>
-                            <button type="button" class="menu_button" id="tm-export-settings-btn"><i class="fa-solid fa-file-export" aria-hidden="true"></i> 导出配置</button>
-                        </div>
-                        <p class="tm-preview-hint">配置备份包含收藏、绑定、使用次数、导入记录和预览图，不包含主题文件。</p>
-                        </section>
-                    `;
-                    let openFontSettings = false;
-                    const wandToggle = popupContent.querySelector('#tm-wand-entry-toggle');
-                    wandToggle.checked = wandEntryEnabled;
-                    wandToggle.addEventListener('change', () => {
-                        wandEntryEnabled = wandToggle.checked;
-                        saveJSON(WAND_ENTRY_KEY, wandEntryEnabled);
-                        syncWandEntry();
-                    });
-                    popupContent.querySelector('#tm-font-lock-btn').addEventListener('click', () => { openFontSettings = true; closePanelDialog(popupContent); });
-                    const shieldToggle = popupContent.querySelector('#tm-opaque-shield-toggle');
-                    shieldToggle.checked = opaquePanelsEnabled;
-                    shieldToggle.addEventListener('change', () => {
-                        opaquePanelsEnabled = shieldToggle.checked;
-                        saveJSON(OPAQUE_PANELS_KEY, opaquePanelsEnabled);
-                        injectAndSyncOpaquePanelShield(opaquePanelsEnabled);
-                    });
-
-                    popupContent.querySelector('#batch-import-btn').onclick = () => fileInput.click();
-                    popupContent.querySelector('#tm-export-settings-btn').onclick = exportSettings;
-                    popupContent.querySelector('#tm-import-settings-btn').onclick = () => settingsFileInput.click();
-                    const autoCheckbox = popupContent.querySelector('#tm-auto-capture-checkbox');
+                        </div>`;
                     const statsBox = popupContent.querySelector('#tm-preview-stats-box');
-                    const syncPalettesBtn = popupContent.querySelector('#tm-sync-palettes-btn');
                     const clearBtn = popupContent.querySelector('#tm-clear-previews-btn');
-                    syncPalettesBtn?.addEventListener('click', () => syncAllOfflineThemePalettesOnce());
-
-                    autoCheckbox.checked = Boolean(autoCapturePreview);
+                    popupContent.querySelector('#tm-sync-palettes-btn').addEventListener('click', () => syncAllOfflineThemePalettesOnce());
                     const refreshStats = async () => {
                         try {
                             const { count, totalBytes } = await getPreviewStorageStats();
                             const sizeText = totalBytes >= 1024 * 1024
-                                ? `${(totalBytes / (1024 * 1024)).toFixed(2)} MB`
-                                : `${Math.round(totalBytes / 1024)} KB`;
-                            statsBox.innerHTML = `已缓存真实预览图：<b>${count}</b> 张（共占 <b>${sizeText}</b>，独立存于浏览器本地数据库）`;
+                                ? (totalBytes / (1024 * 1024)).toFixed(2) + ' MB'
+                                : Math.round(totalBytes / 1024) + ' KB';
+                            statsBox.innerHTML = '已缓存真实预览图 <b>' + count + '</b> 张（共占 <b>' + sizeText + '</b>，独立存于浏览器本地数据库）';
                             clearBtn.disabled = count === 0;
                         } catch (_err) {
                             statsBox.textContent = '统计预览图缓存失败。';
                         }
                     };
-
-                    autoCheckbox.addEventListener('change', () => {
-                        autoCapturePreview = autoCheckbox.checked;
-                        saveJSON(AUTO_CAPTURE_PREVIEW_KEY, autoCapturePreview);
-                        updateCurrentThemeBar();
-                        toastr.info(autoCapturePreview ? '已开启：切换到无图主题时将自动保存缩略图。' : '已关闭自动抓拍预览图。');
-                        if (autoCapturePreview) {
-                            scheduleAutoCaptureForActiveTheme(getCurrentActiveThemeName(), 800);
-                        }
-                    });
-
-
-
                     clearBtn.addEventListener('click', async () => {
                         if (!confirm('确定要清空本地保存的所有主题预览图吗？（不会删除任何主题文件，清空后将恢复离线配色模拟显示）')) return;
                         await clearAllPreviewImages();
@@ -7217,12 +7329,11 @@ html[data-tm-chat-font-lock="1"] body #chat .mes .mes_text span:not([class*="fa-
                         await buildThemeUI();
                         toastr.success('已清空所有本地预览图缓存。');
                     });
-
-                    await refreshStats();
-                    await callGenericPopup(popupContent, POPUP_TYPE.DISPLAY, null, { wide: true });
-                    if (openFontSettings) await openChatFontLockDialog();
+                    const popupTask = callGenericPopup(popupContent, POPUP_TYPE.DISPLAY, null, { wide: true });
+                    refreshStats();
+                    await popupTask;
                 }
-                
+
                 async function performBatchRename(renameLogic) {
                     if (selectedForBatch.size === 0) { toastr.info('请先选择至少一个主题。'); return; }
                     showLoader();
@@ -7644,7 +7755,7 @@ html[data-tm-chat-font-lock="1"] body #chat .mes .mes_text span:not([class*="fa-
                     await buildThemeUI();
                 });
 
-                managerPanel.querySelector('#tm-current-more-btn').addEventListener('click', () => openThemeActions(getCurrentActiveThemeName()));
+                managerPanel.querySelector('#tm-current-more-btn').addEventListener('click', event => openThemeActions(getCurrentActiveThemeName(), event.currentTarget));
 
                 groupModeBar?.addEventListener('click', async (event) => {
                     const modeBtn = event.target.closest('.tm-group-tab');
@@ -7690,7 +7801,7 @@ html[data-tm-chat-font-lock="1"] body #chat .mes .mes_text span:not([class*="fa-
                 });
 
                 managerPanel.querySelector('#tm-filter-btn').addEventListener('click', () => openLibraryDialog());
-                managerPanel.querySelector('#tm-groups-btn').addEventListener('click', () => openLibraryDialog(true));
+                managerPanel.querySelector('#tm-groups-btn').addEventListener('click', event => openLibraryDialog(true, event.currentTarget));
                 managerPanel.querySelector('#tm-manage-folders-btn').addEventListener('click', openFolderManager);
                 listLayoutSelect.addEventListener('change', async () => {
                     listLayout = listLayoutSelect.value;
@@ -7704,9 +7815,7 @@ html[data-tm-chat-font-lock="1"] body #chat .mes .mes_text span:not([class*="fa-
                     galleryPage = 1;
                     await redrawThemePage(true);
                 }));
-                previewSettingsBtn.addEventListener('click', async () => {
-                    await openPreviewSettingsDialog();
-                });
+                previewSettingsBtn.addEventListener('click', event => openPluginSettings(event.currentTarget));
 
                 currentThemeTagsEl.addEventListener('click', async (event) => {
                     await ensureThemeListInitialized();
@@ -7885,14 +7994,14 @@ html[data-tm-chat-font-lock="1"] body #chat .mes .mes_text span:not([class*="fa-
                 document.querySelector('#batch-delete-btn').addEventListener('click', performBatchDelete);
                 document.querySelector('#batch-dissolve-btn').addEventListener('click', performBatchDissolve);
 
-                async function performThemeAction(themeName, action) {
+                async function performThemeAction(themeName, action, trigger) {
                     const theme = allParsedThemes.find(theme => theme.value === themeName);
                     if (!theme) { toastr.info('该主题已不存在，请重新选择。'); return; }
                     if (theme.builtin && ['move', 'rename', 'delete'].includes(action)) { toastr.info('内置主题为只读。'); return; }
                     armUiActionCooldown(420);
                     if (action === 'background') {
                         if (themeBackgroundBindings[themeName]) {
-                            await openBoundBgActionDialog(themeName);
+                            await openBoundBgActionDialog(themeName, trigger);
                         } else {
                             startBackgroundBindingForTheme(themeName);
                         }
@@ -8010,7 +8119,7 @@ html[data-tm-chat-font-lock="1"] body #chat .mes .mes_text span:not([class*="fa-
                     const rowToolsButton = target.closest('.tm-row-tools-btn');
                     if (rowToolsButton) {
                         const row = rowToolsButton.closest('.theme-item');
-                        if (!isBatchEditMode) await openThemeActions(row.dataset.value);
+                        if (!isBatchEditMode) await openThemeActions(row.dataset.value, rowToolsButton);
                         return;
                     }
                     const button = target.closest('button');

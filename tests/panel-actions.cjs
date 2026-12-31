@@ -43,6 +43,7 @@ const output = fs.mkdtempSync(path.join(os.tmpdir(), 'theme-manager-actions-'));
         await page.locator('dialog.tm-manager-popup[open]').waitFor({ state: 'visible' });
     };
     const close = async selector => {
+        if (await page.locator('#tm-floating-menu ' + selector).count()) { await page.keyboard.press('Escape'); return; }
         await page.locator('dialog[open]:has(' + selector + ') > .popup-button-close').click();
         await page.waitForFunction(selector => !document.querySelector('dialog[open]:has(' + selector + ')'), selector);
     };
@@ -138,12 +139,12 @@ const output = fs.mkdtempSync(path.join(os.tmpdir(), 'theme-manager-actions-'));
         }, moved);
         await close('.tm-preview-dialog');
         await menu(moved, 'background');
-        await page.locator('#tm-remove-bound-bg-btn').click();
+        await page.locator('[data-menu-action="unbind"]').click();
         await page.waitForFunction(name => !SillyTavern.getContext().extensionSettings['theme-manager'].themeManager_backgroundBindings[name], moved);
         assert.equal(await page.locator('dialog.tm-manager-popup[open]').count(), 1, '解绑只关闭绑定子弹窗');
         for (let i = 0; i < 2; i++) {
             await menu(moved, 'background');
-            if (i) await page.locator('#tm-change-bound-bg-btn').click();
+            if (i) await page.locator('[data-menu-action="change"]').click();
             await page.waitForFunction(() => !document.querySelector('dialog.tm-manager-popup[open]') && document.querySelector('#Backgrounds').classList.contains('openDrawer'));
             await page.locator('#bg_menu_content .bg_example[bgfile]').first().click();
             await page.locator('dialog.tm-manager-popup[open]').waitFor({ state: 'visible' });
@@ -152,12 +153,13 @@ const output = fs.mkdtempSync(path.join(os.tmpdir(), 'theme-manager-actions-'));
         }
         console.log('通过，缓存缩略图、上传预览、背景解绑/绑定/更换及返回独立窗口');
         await page.locator('#tm-preview-settings-btn').click();
-        await page.locator('#tm-font-lock-btn').click();
+        await page.locator('[data-settings-action="font"]').click();
         await page.locator('.tm-font-lock-dialog').waitFor({ state: 'visible' });
         await close('.tm-font-lock-dialog');
         assert.equal(await page.locator('dialog.tm-manager-popup[open]').count(), 1);
         await page.locator('#tm-random-scope-btn').click();
-        await page.locator('dialog[open]:has(.random-category-picker) .popup-button-cancel').click();
+        await page.keyboard.press('Escape');
+        assert(await page.locator('#tm-floating-menu').isHidden());
         await page.locator('#day-night-profile-btn').click();
         await page.locator('dialog[open]:has(.day-night-profile-manager) .popup-button-cancel').click();
         await page.evaluate(({ other, current }) => {
@@ -185,6 +187,7 @@ const output = fs.mkdtempSync(path.join(os.tmpdir(), 'theme-manager-actions-'));
             await page.locator('.tm-library-sheet').getByRole('button', { name: '管理分组 / 选择文件夹' }).click();
             await page.getByRole('button', { name: '管理分组 ' + folder, exact: true }).click();
             await page.locator('.tm-action-sheet [data-menu-action="' + action + '"]').click();
+            await close('.tm-folders-sheet');
         };
         const groupWrites = themeWrites.length;
         const groupUsage = await page.evaluate(name => SillyTavern.getContext().extensionSettings['theme-manager'].themeManager_usage[name], moved);
@@ -238,6 +241,7 @@ const output = fs.mkdtempSync(path.join(os.tmpdir(), 'theme-manager-actions-'));
         await page.waitForFunction(name => !SillyTavern.getContext().themes.list().some(theme => theme.key === name), moved);
         await page.waitForFunction(() => document.querySelectorAll('.theme-content .theme-item').length === 1);
         await page.locator('#tm-preview-settings-btn').click();
+        await page.locator('[data-settings-action="data"]').click();
         const importChooser = page.waitForEvent('filechooser');
         await page.locator('#batch-import-btn').click();
         await (await importChooser).setFiles(['导入甲', '导入乙', ''].map((folder, i) => ({

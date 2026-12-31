@@ -21,7 +21,7 @@ const mapKey = 'themeManager_themeFolders';
     });
     await page.route('**/api/themes/rename', route => {
         const body = route.request().postDataJSON();
-        mutations.push(body);
+        if (body.oldName?.includes(prefix)) mutations.push(body);
         if (failRename && body.oldName === failed) return route.fulfill({ status: 503, contentType: 'application/json', body: JSON.stringify({ error: 'QA rename failure' }) });
         return route.continue();
     });
@@ -86,6 +86,7 @@ const mapKey = 'themeManager_themeFolders';
         assert.equal(doc.custom_css, ':root { --qa-migration: 42; }', '原生改名保留完整主题内容');
         console.log('通过：真实原生接口清理旧前缀、重名保护、当前主题与统计/收藏/角色/字号继承、503 保留原件、内置主题只读');
         await page.locator('#tm-preview-settings-btn').click();
+        await page.locator('[data-settings-action="data"]').click();
         const oldBackup = { themeManager_usage: { [legacy[0]]: { count: 9, imported: 43 } }, themeManager_favorites: [legacy[0]], themeManager_characterThemeBindings: { qa: legacy[0] } };
         const chooser = page.waitForEvent('filechooser');
         await page.locator('#tm-import-settings-btn').click();

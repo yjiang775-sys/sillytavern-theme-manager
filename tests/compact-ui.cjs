@@ -39,18 +39,20 @@ const fixtures = Array.from({ length: 492 }, (_, i) => ({
         await page.waitForTimeout(250); // 搜索本身有 140ms 防抖。
     };
     const closeSheet = async () => {
-        await page.locator('dialog[open]:has(.tm-sheet) .popup-button-close:visible').click();
-        await page.waitForFunction(() => !document.querySelector('dialog[open]:has(.tm-sheet)'));
+        if (await page.locator('#tm-floating-menu').isVisible()) { await page.keyboard.press('Escape'); return; }
+        await page.locator('dialog[open]:has(.tm-sheet:not(.tm-popover)) > .popup-button-close:visible').click();
+        await page.waitForFunction(() => !document.querySelector('dialog[open]:has(.tm-sheet:not(.tm-popover))'));
     };
     const group = async value => {
         await page.locator('#tm-groups-btn').click();
         await page.locator('[data-group-filter="' + value + '"]').click();
-        await page.waitForFunction(() => !document.querySelector('dialog[open]:has(.tm-library-sheet)'));
+        await page.waitForFunction(() => !document.querySelector('#tm-floating-menu:popover-open'));
     };
     const display = async (selector, value) => {
         await page.locator('#tm-filter-btn').click();
         await page.locator(selector).selectOption(value);
-        await closeSheet();
+        await page.locator('#tm-filter-btn').click();
+        assert(await page.locator('#tm-inline-settings').isHidden());
     };
     const title = key => page.locator('.theme-list .theme-item[data-value="' + key + '"] .theme-item-name');
     const tapTheme = async key => {
@@ -109,6 +111,14 @@ const fixtures = Array.from({ length: 492 }, (_, i) => ({
         await rows(8);
         assert.equal(await page.locator('.theme-category-title').count(), 0, '平铺不创建分组标题');
         assert.match(await page.locator('.tm-results-summary').innerText(), /492/);
+        const libraryRows = await page.locator('.theme-content .theme-item').elementHandles();
+        for (const trigger of ['.tm-row-tools-btn', '#tm-groups-btn', '#tm-preview-settings-btn', '#tm-random-scope-btn']) {
+            await page.locator(trigger).first().click();
+            await page.keyboard.press('Escape');
+        }
+        assert(await Promise.all(libraryRows.map(row => row.evaluate(element => element.isConnected))).then(values => values.every(Boolean)), '492 套主题下打开和关闭菜单保持当前页节点');
+        for (const row of libraryRows) await row.dispose();
+
         for (const size of [4, 8, 12, 16, 24, 36]) {
             await page.locator('.theme-gallery-page-size').selectOption(String(size));
             await rows(size);
@@ -195,7 +205,7 @@ const fixtures = Array.from({ length: 492 }, (_, i) => ({
         await page.locator('.tm-row-tools-btn').click();
         assert.equal(await page.locator('.tm-sheet [data-menu-action]').count(), 6);
         await closeSheet();
-        assert.equal(await page.locator('dialog[open]:has(.tm-sheet)').count(), 0);
+        assert.equal(await page.locator('#tm-floating-menu:popover-open').count(), 0);
         await search('');
         await page.locator('#tm-current-locate-btn').click();
         await page.evaluate(async () => { const ctx = SillyTavern.getContext(); const builtin = ctx.themes.list().find(theme => theme.builtin); await ctx.themes.apply(builtin.name, { source: builtin.source }); });
@@ -261,7 +271,9 @@ const fixtures = Array.from({ length: 492 }, (_, i) => ({
         }
         await page.locator('#tm-preview-settings-btn').click();
         await page.locator('#tm-wand-entry-toggle').check();
-        for (const label of ['快捷入口', '阅读体验', '预览管理', '数据管理']) assert((await page.locator('.tm-preview-settings-dialog').innerText()).includes(label));
+        for (const label of ['魔法棒快捷入口', '使用后自动抓拍', '界面防透底', '聊天正文字号与补偿', '预览管理', '数据管理']) assert((await page.locator('.tm-settings-menu').innerText()).includes(label));
+        await page.locator('[data-settings-action="data"]').click();
+        assert(await page.locator('#user-settings-block').evaluate(drawer => !drawer.classList.contains('closedDrawer')), '从设置菜单进入数据管理保持原抽屉打开');
         const download = page.waitForEvent('download');
         await page.locator('#tm-export-settings-btn').click();
         const backup = JSON.parse(fs.readFileSync(await (await download).path(), 'utf8'));
