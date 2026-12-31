@@ -217,6 +217,48 @@ const fixtures = Array.from({ length: 492 }, (_, i) => ({
         await page.evaluate(() => {
             if (document.querySelector('#user-settings-block').classList.contains('closedDrawer')) document.querySelector('#user-settings-button .drawer-toggle').click();
         });
+        const panelToggle = page.locator('#user-settings-block #tm-panel-toggle');
+        await panelToggle.waitFor({ state: 'visible' });
+        // 只调整视口不会切换主指针，桌面布局需用鼠标模式验收。
+        const cdp = await page.context().newCDPSession(page);
+        const setTouch = enabled => cdp.send('Emulation.setTouchEmulationEnabled', { enabled });
+        for (const width of [1090, 1280, 375]) {
+            await page.setViewportSize({ width, height: 850 });
+            await setTouch(width === 375);
+            for (const expanded of [true, false]) {
+                if (await panelToggle.getAttribute('aria-expanded') !== String(expanded)) await panelToggle.click();
+                assert.equal(await page.locator('#theme-manager-content').isVisible(), expanded);
+                const layout = await page.locator('.luker-us-theme-selector-row').evaluate(row => {
+                    const style = getComputedStyle(row);
+                    const panel = row.querySelector('#theme-manager-panel').getBoundingClientRect();
+                    const controls = row.querySelector('.luker-us-theme-controls').getBoundingClientRect();
+                    return {
+                        available: row.clientWidth - parseFloat(style.paddingLeft) - parseFloat(style.paddingRight),
+                        width: panel.width, below: controls.top >= panel.bottom - 1,
+                        overflow: row.scrollWidth - row.clientWidth,
+                    };
+                });
+                assert(Math.abs(layout.width - layout.available) <= 1 && layout.below && layout.overflow <= 1,
+                    '设置页主题美化应独占整行，原生控件在下方 ' + JSON.stringify({ width, expanded, layout }));
+                if (!expanded) continue;
+                await search(prefix);
+                await rows(8);
+                const list = await page.locator('#theme-manager-panel').evaluate(panel => {
+                    const rect = selector => panel.querySelector(selector).getBoundingClientRect();
+                    const row = rect('.theme-list .theme-item');
+                    const title = rect('.tm-row-title');
+                    const meta = rect('.tm-row-meta');
+                    return {
+                        height: row.height, offset: row.top - panel.getBoundingClientRect().top,
+                        singleLine: title.right < meta.left && Math.abs(title.top - meta.top) < 4,
+                        usageVisible: rect('.tm-usage').right <= meta.right + 1,
+                    };
+                });
+                if (width === 375) assert(list.height >= 52 && !list.singleLine, '手机保留双行触控列表');
+                else assert(list.height >= 44 && list.height <= 45 && list.offset < 200 && list.singleLine && list.usageVisible,
+                    '桌面紧凑列表应保留名称、分组与次数 ' + JSON.stringify(list));
+            }
+        }
         await page.locator('#tm-preview-settings-btn').click();
         await page.locator('#tm-wand-entry-toggle').check();
         for (const label of ['快捷入口', '阅读体验', '预览管理', '数据管理']) assert((await page.locator('.tm-preview-settings-dialog').innerText()).includes(label));
@@ -262,17 +304,56 @@ const fixtures = Array.from({ length: 492 }, (_, i) => ({
         await search(prefix);
         await page.locator('#theme-gallery-toggle-btn').click();
         await rows(8);
+        await page.setViewportSize({ width: 1280, height: 900 });
+        await setTouch(false);
+        await page.locator('#batch-edit-btn').click();
+        const panel = page.locator('#theme-manager-panel');
+        for (const [width, columns] of [[420, 2], [460, 3], [556, 3], [680, 4]]) {
+            const layout = await panel.evaluate((panel, width) => {
+                panel.style.width = width + 'px';
+                const rect = selector => panel.querySelector(selector).getBoundingClientRect();
+                const mid = selector => rect(selector).top + rect(selector).height / 2;
+                return {
+                    columns: getComputedStyle(panel.querySelector('.theme-gallery-grid')).gridTemplateColumns.split(' ').length,
+                    paired: Math.abs(mid('.tm-current-theme-bar') - mid('.tm-quick-tools')) < 1 &&
+                        Math.abs(mid('.tm-search-row') - mid('.tm-library-filters')) < 1,
+                    fullWidth: ['#batch-actions-bar', '.theme-content'].every(s => Math.abs(rect(s).width - width) < 1),
+                    overflow: panel.scrollWidth - panel.clientWidth,
+                };
+            }, width);
+            assert.deepEqual(layout, { columns, paired: columns > 2, fullWidth: true, overflow: 0 }, '独立窗口实际面板宽度 ' + width);
+        }
+        await panel.evaluate(panel => panel.style.removeProperty('width'));
+        await page.locator('#batch-edit-btn').click();
+        await setTouch(true);
+        assert(await page.evaluate(() => matchMedia('(pointer: coarse)').matches), '切回触屏模式');
         const layouts = [];
-        for (const width of [320, 375, 412, 1280]) {
-            await page.setViewportSize({ width, height: 900 });
-            await page.locator('#theme-manager-panel').evaluate(panel => panel.scrollIntoView({ block: 'start' }));
-            const layout = await page.locator('#theme-manager-panel').evaluate(panel => {
+        for (const [width, height] of [[320, 656], [375, 850], [390, 844], [412, 915], [844, 390], [1280, 900]]) {
+            await page.setViewportSize({ width, height });
+            await panel.evaluate(panel => panel.scrollIntoView({ block: 'start' }));
+            const layout = await panel.evaluate(panel => {
                 const content = panel.querySelector('.theme-content');
                 const pager = panel.querySelector('.theme-gallery-pager').getBoundingClientRect();
-                return { width: innerWidth, client: panel.clientWidth, scroll: panel.scrollWidth, overflow: getComputedStyle(content).overflowY, maxHeight: getComputedStyle(content).maxHeight, pagerBottom: pager.bottom };
+                const columns = getComputedStyle(panel.querySelector('.theme-gallery-grid')).gridTemplateColumns.split(' ').length;
+                const stacked = panel.querySelector('.tm-quick-tools').getBoundingClientRect().top >= panel.querySelector('.tm-current-theme-bar').getBoundingClientRect().bottom;
+                return { width: innerWidth, client: panel.clientWidth, scroll: panel.scrollWidth, columns, stacked, overflow: getComputedStyle(content).overflowY, maxHeight: getComputedStyle(content).maxHeight, pagerBottom: pager.bottom };
             });
             assert(layout.scroll <= layout.client + 1, '面板不能横向溢出 ' + width);
-            if (width <= 720) { assert.equal(layout.overflow, 'visible'); assert.equal(layout.maxHeight, 'none'); assert(layout.pagerBottom <= 901); }
+            assert(layout.columns === 2 && layout.stacked, '触屏横竖屏均保留双列与分行按钮 ' + width);
+            assert.equal(layout.overflow, 'visible');
+            assert.equal(layout.maxHeight, 'none');
+            assert(layout.pagerBottom <= height + 1, '独立窗口分页不能超出视口');
+            if (width === 320) {
+                const pagerOnTop = await panel.evaluate(panel => {
+                    const pager = panel.querySelector('.theme-gallery-pager');
+                    const action = panel.querySelector('.theme-gallery-card:nth-child(5) .theme-gallery-quick-actions button');
+                    const mid = el => el.getBoundingClientRect().top + el.offsetHeight / 2;
+                    panel.closest('.popup-content').scrollTop += mid(action) - mid(pager);
+                    const x = action.getBoundingClientRect().left + action.offsetWidth / 2;
+                    return pager.contains(document.elementFromPoint(x, mid(action)));
+                });
+                assert(pagerOnTop, '画廊快捷按钮滚至吸底分页下方时不能拦截点击');
+            }
             layouts.push(layout);
             await page.screenshot({ path: path.join(output, 'compact-' + width + '.png') });
         }
@@ -285,8 +366,9 @@ const fixtures = Array.from({ length: 492 }, (_, i) => ({
         assert(parseFloat(themed.font) <= 16, '按钮字体不被全局 CSS 放大');
         await page.screenshot({ path: path.join(output, 'compact-global-css.png') });
         await override.evaluate(element => element.remove());
+        await cdp.detach();
         assert.deepEqual(errors, [], '无浏览器 pageerror');
-        console.log('通过，手机外层滚动、四种宽度及全局主题 CSS；截图：' + output);
+        console.log('通过，桌面自适应布局、手机横竖屏滚动、吸底分页及全局主题 CSS；截图：' + output);
         console.log('宿主性能告警次数：' + alerts.length);
     } catch (error) {
         console.error(error);

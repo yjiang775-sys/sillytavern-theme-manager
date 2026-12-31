@@ -4021,8 +4021,14 @@ html[data-tm-opaque-panels="1"] body .swal2-popup {
                         <div class="theme-content"></div>
                     </div>`;
                 if (isLuker) {
-                    originalContainer.before(managerPanel);
-                    managerPanel.closest('.luker-us-theme-selector-row')?.classList.add('tm-mobile-theme-row');
+                    // Luker 会包装 #themes，面板直接挂到设置行，避免与原生选择器争用宽度。
+                    const themeRow = originalSelect.closest('.luker-us-theme-selector-row');
+                    if (themeRow) {
+                        themeRow.classList.add('tm-mobile-theme-row');
+                        themeRow.prepend(managerPanel);
+                    } else {
+                        originalContainer.before(managerPanel);
+                    }
                     managerPanel.querySelector('#native-buttons-container').remove();
                 } else {
                     originalContainer.prepend(managerPanel);
@@ -4040,7 +4046,7 @@ html[data-tm-opaque-panels="1"] body .swal2-popup {
                 const dayNightProfileBtn = managerPanel.querySelector('#day-night-profile-btn');
                 const foldBtn = managerPanel.querySelector('#tm-fold');
                 const sortSelect = managerPanel.querySelector('#tm-sort');
-                const mobileLayout = window.matchMedia('(max-width: 720px)');
+                const mobileLayout = window.matchMedia('(max-width: 720px), (pointer: coarse) and (max-height: 540px)');
                 const filterControls = managerPanel.querySelector('#tm-filter-controls');
                 const displayControls = managerPanel.querySelector('#tm-display-controls');
                 const listLayoutSelect = managerPanel.querySelector('#tm-list-layout');
@@ -6681,7 +6687,7 @@ html[data-tm-chat-font-lock="1"] body #chat .mes .mes_text span:not([class*="fa-
                                 const colorDot = cachedColor?.sig === buildThemeColorSignature(theme.value) ? COLOR_DOT_MAP.get(mapColor12ToActiveGroup(cachedColor.c12, colorGranularity)) : '';
                                 item.innerHTML = `
                                     <span class="theme-item-name" title="${escapeHtml(theme.value)}"><span class="tm-row-title">${colorDot ? `<span class="tm-color-dot" style="background:${escapeHtml(colorDot)}"></span>` : ''}${escapeHtml(theme.display)}</span>
-                                    <span class="tm-row-meta">${escapeHtml(theme.tags.join(" · "))} · ${countBadge(theme.value)}</span></span>
+                                    <span class="tm-row-meta"><span class="tm-row-tags">${escapeHtml(theme.tags.join(" · "))}</span> · ${countBadge(theme.value)}</span></span>
                                     <span class="tm-row-state" aria-hidden="true">✓</span>
                                     <button type="button" class="tm-row-tools-btn" title="管理此主题" aria-label="管理此主题"><i class="fa-solid fa-ellipsis" aria-hidden="true"></i></button>`;
                                 item.classList.toggle('active', theme.value === active);
