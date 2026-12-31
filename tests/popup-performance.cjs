@@ -40,10 +40,20 @@ const oldName = '[' + prefix + ']' + names[1];
         await page.evaluate(() => document.querySelectorAll('dialog[open]').forEach(dialog => dialog.querySelector('.popup-button-ok')?.click() || dialog.close()));
     };
     const close = async selector => {
+        if (await page.locator('#tm-floating-menu ' + selector).count()) { await page.keyboard.press('Escape'); return; }
         await page.locator('dialog[open]:has(' + selector + ') > .popup-button-close').click();
         await page.waitForFunction(selector => !document.querySelector('dialog[open]:has(' + selector + ')'), selector);
     };
     const popupStyle = async selector => {
+        if (await page.locator('#tm-floating-menu ' + selector).count()) {
+            const style = await page.locator('#tm-floating-menu').evaluate(menu => ({
+                open: menu.matches(':popover-open'), animation: getComputedStyle(menu).animationName,
+                blur: getComputedStyle(menu).backdropFilter,
+                backdrop: getComputedStyle(menu, '::backdrop').backgroundColor,
+            }));
+            assert(style.open); assert.equal(style.animation, 'none'); assert.equal(style.blur, 'none');
+            assert.equal(style.backdrop, 'rgba(0, 0, 0, 0)'); return;
+        }
         const style = await page.locator('dialog[open]:has(' + selector + ')').evaluate(dialog => ({
             marked: dialog.classList.contains('tm-popup'), animation: getComputedStyle(dialog).animationName,
             backdrop: getComputedStyle(dialog, '::backdrop').backdropFilter,
@@ -115,11 +125,117 @@ const oldName = '[' + prefix + ']' + names[1];
         await page.waitForFunction(name => JSON.parse(localStorage.getItem('themeManager_themeColorsV1') || '{}')[name]?.c12 === '红色', names[0]);
         assert(!reads.slice(readStart).includes(names[0]), '识别有截图的主题不额外读取完整主题 JSON');
         await close('.tm-library-sheet');
-        await page.locator('#tm-filter-btn').click(); await popupStyle('.tm-library-sheet'); await close('.tm-library-sheet');
+        await page.locator('#tm-filter-btn').click();
+        assert(await page.locator('#tm-inline-settings').isVisible());
+        await page.locator('#tm-filter-btn').click();
         await page.locator('.theme-gallery-card[data-value="' + names[0] + '"] .tm-row-tools-btn').click();
         await popupStyle('.tm-action-sheet'); await close('.tm-action-sheet');
-        await page.locator('#tm-preview-settings-btn').click(); await popupStyle('.tm-preview-settings-dialog'); await close('.tm-preview-settings-dialog');
-        console.log('通过：截图覆盖页面配色，管理窗口、分组、排序、主题菜单及设置均无背景模糊和弹出动画');
+        await page.locator('#tm-preview-settings-btn').click(); await popupStyle('.tm-settings-menu'); await close('.tm-settings-menu');
+        console.log('通过：截图覆盖页面配色，管理窗口静态遮罩，分组/主题/设置为无模糊锚点菜单，排序原位展开');
+        await page.waitForFunction(() => document.querySelector('#tm-color-scan-status').hidden);
+        await page.waitForTimeout(300);
+        await page.evaluate(() => {
+            window.__tmOriginalCards = [...document.querySelectorAll('.theme-content .theme-item')];
+            window.__tmMenuMutations = 0;
+            window.__tmMenuObserver = new MutationObserver(records => { window.__tmMenuMutations += records.filter(record => record.type === 'childList').length; });
+            window.__tmMenuObserver.observe(document.querySelector('.theme-content'), { childList: true, subtree: true });
+        });
+        const times = [];
+        for (let cycle = 0; cycle < 3; cycle++) {
+            for (const trigger of ['.tm-row-tools-btn', '#tm-groups-btn', '#tm-preview-settings-btn', '#tm-random-scope-btn']) {
+                const button = page.locator(trigger).first();
+                await button.evaluate(button => { window.__tmMenuStart = performance.now(); button.click(); });
+                await page.locator('#tm-floating-menu').waitFor({ state: 'visible' });
+                times.push(await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => resolve(Math.round(performance.now() - window.__tmMenuStart))))));
+                assert.equal(await page.locator('#tm-floating-menu').count(), 1, '所有菜单共用一个 DOM');
+                await page.keyboard.press('Escape');
+                assert(await button.evaluate(button => document.activeElement === button), 'Esc 恢复触发按钮焦点');
+                assert.equal(await button.getAttribute('aria-expanded'), 'false');
+            }
+            await page.locator('#tm-filter-btn').click();
+            assert(await page.locator('#tm-inline-settings').isVisible());
+            await page.locator('#tm-filter-btn').click();
+        }
+        assert.deepEqual(await page.evaluate(() => {
+            window.__tmMenuObserver.disconnect();
+            return { mutations: window.__tmMenuMutations, same: window.__tmOriginalCards.every(card => card.isConnected) };
+        }), { mutations: 0, same: true }, '菜单和原位排序开关不重建主题卡片');
+        console.log('通过：12 次菜单开关共用 DOM、Esc 焦点还原、卡片节点零重建；本机点击至观测帧 ' + JSON.stringify(times) + 'ms');
+        await page.locator('#tm-random-scope-btn').click();
+        const scope = await page.locator('[data-menu-action="1"]').innerText();
+        const previousFilter = await page.locator('#tm-groups-btn').innerText();
+        await page.locator('[data-menu-action="1"]').click();
+        assert.equal(await page.evaluate(() => JSON.parse(localStorage.getItem('themeManager_randomCategory'))), scope.trim(), '随机范围选择持久化');
+        assert.equal(await page.locator('#tm-groups-btn').innerText(), previousFilter, '随机范围不改变主题库筛选');
+        await page.locator('#tm-random-scope-btn').click();
+        assert.equal(await page.locator('[data-menu-action="1"]').getAttribute('aria-pressed'), 'true');
+        await page.locator('[data-menu-action="0"]').click();
+        await page.locator('#tm-preview-settings-btn').click();
+        await page.keyboard.press('Tab');
+        assert.equal(await page.evaluate(() => document.activeElement.id), 'tm-wand-entry-toggle', '键盘可进入菜单开关');
+        await page.keyboard.press('Tab');
+        assert.equal(await page.evaluate(() => document.activeElement.id), 'tm-auto-capture-checkbox');
+        await page.keyboard.press('Escape');
+        await page.locator('.tm-row-tools-btn').first().click();
+        assert.match(await page.locator('.tm-menu-summary').innerText(), /使用 \d+ 次/);
+        assert.equal(await page.locator('.tm-action-sheet [data-menu-action="favorite"]').count(), 0, '画廊已有收藏按钮');
+        await page.keyboard.press('Escape');
+        await page.locator('#tm-preview-settings-btn').click();
+        await page.evaluate(() => {
+            window.__tmOutsideClicks = 0;
+            document.querySelector('.theme-gallery-card').addEventListener('click', () => window.__tmOutsideClicks++);
+        });
+        const card = await page.locator('.theme-gallery-card').first().boundingBox();
+        // 设置菜单位于顶部，卡片底部在菜单外。
+        const menuBounds = await page.locator('#tm-floating-menu').boundingBox();
+        const outside = { x: card.x + card.width / 2, y: card.y + card.height - 10 };
+        if (outside.y <= menuBounds.y + menuBounds.height) outside.y = menuBounds.y + menuBounds.height + 8;
+        await page.mouse.click(outside.x, outside.y);
+        assert(await page.locator('#tm-floating-menu').isHidden(), '点外部关闭');
+        assert.equal(await page.evaluate(() => window.__tmOutsideClicks), 0, '关闭菜单的点击不穿透至卡片');
+        for (const [width, height] of [[320, 656], [390, 844], [568, 320], [844, 390], [1280, 900]]) {
+            await page.setViewportSize({ width, height });
+            assert(await page.locator('.theme-gallery-pager select').evaluateAll(selects => selects.every(select => parseFloat(getComputedStyle(select).fontSize) >= 16)),
+                '触屏分页输入保持 16px 字号，避免 iOS 聚焦缩放');
+            for (const trigger of ['#tm-preview-settings-btn', '#tm-groups-btn', '#tm-random-scope-btn', '.tm-row-tools-btn']) {
+                await page.locator(trigger).first().click();
+                const bounds = await page.locator('#tm-floating-menu').boundingBox();
+                assert(bounds.x >= 0 && bounds.y >= 0 && bounds.x + bounds.width <= width + 1 && bounds.y + bounds.height <= height + 1,
+                    '横竖屏菜单在视口内 ' + JSON.stringify({ width, height, trigger, bounds }));
+                const menuLayout = await page.locator('#tm-floating-menu').evaluate(menu => {
+                    const style = getComputedStyle(menu);
+                    return { scroll: menu.scrollHeight, client: menu.clientHeight, border: parseFloat(style.borderTopWidth) + parseFloat(style.borderBottomWidth) };
+                });
+                if (menuLayout.scroll + menuLayout.border <= height - 16) {
+                    assert(menuLayout.scroll <= menuLayout.client + 1, '完整菜单可放入视口时不裁短 ' + JSON.stringify({ width, trigger, menuLayout }));
+                }
+                const lastAction = page.locator('#tm-floating-menu button:visible').last();
+                await lastAction.scrollIntoViewIfNeeded();
+                const actionBounds = await lastAction.boundingBox();
+                assert(actionBounds.y >= bounds.y && actionBounds.y + actionBounds.height <= bounds.y + bounds.height + 1,
+                    '菜单底项可完整滚动触达 ' + JSON.stringify({ width, trigger, bounds, actionBounds }));
+                await page.screenshot({ path: path.join(output, 'menu-' + width + '-' + trigger.replace(/[^a-z-]/g, '') + '.png') });
+                await page.keyboard.press('Escape');
+            }
+            await page.locator('.tm-row-tools-btn').first().click();
+            await page.locator('[data-menu-action="preview"]').click();
+            const preview = page.locator('dialog[open]:has(.tm-preview-dialog)');
+            await preview.locator('.tm-preview-stage').waitFor({ state: 'visible' });
+            const previewBounds = await preview.boundingBox();
+            assert(previewBounds.x >= 0 && previewBounds.y >= 0 && previewBounds.x + previewBounds.width <= width + 1 && previewBounds.y + previewBounds.height <= height - 8,
+                '预览弹窗完整位于视口内 ' + JSON.stringify({ width, height, previewBounds }));
+            for (const button of await preview.locator('.tm-preview-btn-row button:visible').all()) {
+                await button.scrollIntoViewIfNeeded();
+                const buttonBounds = await button.boundingBox();
+                const contentBounds = await preview.locator('.popup-content').boundingBox();
+                assert(buttonBounds.y >= contentBounds.y && buttonBounds.y + buttonBounds.height <= contentBounds.y + contentBounds.height + 1,
+                    '预览操作可完整滚动触达 ' + JSON.stringify({ width, buttonBounds, contentBounds }));
+            }
+            const closeBounds = await preview.locator('> .popup-button-close').boundingBox();
+            assert(closeBounds.y >= 0 && closeBounds.y + closeBounds.height <= height, '预览关闭按钮位于视口内');
+            await page.screenshot({ path: path.join(output, 'preview-' + width + '.png') });
+            await close('.tm-preview-dialog');
+        }
         await page.evaluate(async name => { await SillyTavern.getContext().themes.apply(name); }, names[0]);
         await page.waitForFunction(() => getComputedStyle(document.querySelector('#theme-manager-panel')).color === 'rgb(238, 238, 238)');
         const light = await page.addStyleTag({ content: ':root{}' });

@@ -178,7 +178,7 @@ test('魔法棒窗口在慢初始化完成前显示，关闭后还原面板和�
             createComment: () => ({ replaceWith() { restored = true; } }),
             createElement: () => ({ appendChild() {} }),
         },
-        setCollapsed: value => { collapsed = value; }, POPUP_TYPE: { DISPLAY: 1 },
+        closeFloatingMenu() {}, setCollapsed: value => { collapsed = value; }, POPUP_TYPE: { DISPLAY: 1 },
         ensureThemeListInitialized: () => new Promise(resolve => { finishInit = resolve; }),
         callGenericPopup: () => { shown = true; return new Promise(resolve => { closePopup = resolve; }); },
         toastr: { error() {} }, console,
